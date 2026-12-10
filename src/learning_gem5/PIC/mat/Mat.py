@@ -24,7 +24,7 @@ class Mat(ClockedObject):
     pic = Param.Bool(True, "PIC-capable Mat; False = storage only")
 
     # CAL starts only on a Scheduler EXE delivered by MatSetUpRouter.
-    max_cycles = Param.Unsigned(100000, "Maximum active cycles per CAL command")
+    max_cycles = Param.Unsigned(10000000, "Maximum active cycles per CAL command")
 
     # Optional: reports this Mat's non-idle span into tags.setMatBusy()
     # so PICLLCTags can deny CPU access while its job runs. Leave NULL to

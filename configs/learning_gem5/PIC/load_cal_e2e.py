@@ -76,7 +76,7 @@ system.store_ctl = StoreCtrl(system=system)
 system.bank_fetch = BankFetch(system=system)
 system.dma = DMAWritePageSplit(system=system)
 system.tlb_sched = TLBReqScheduler()
-cache = PICCache(system, pic_way_mask=0xFFFE, start_cycles=10**9)
+cache = PICCache(system, pic_way_mask=0xFFFE)
 system.bank_arb = AccessBankArb(num_banks=NUM_BANKS)
 system.autoloadl = AutoLoadL(system=system)
 

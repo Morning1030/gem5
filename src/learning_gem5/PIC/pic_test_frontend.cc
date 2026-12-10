@@ -128,57 +128,131 @@ PicTestFrontend::buildProtocolSmokeTrace()
             static_cast<uint16_t>(8),
             static_cast<uint16_t>(16),
             static_cast<uint16_t>(64)};
-
+        // append switch(PicFunctionBuilder::switch());
         append(PicFunctionBuilder::load(
             0x80001000,
-            0x00020000,
+            0x10020000,
             size,
-            commandId++
+            1
         ));
-        for (const std::string &line : calCmds) {
-            std::istringstream in(line);
-            std::vector<uint64_t> f;
-            std::string word;
-            while (in >> word)
-                f.push_back(std::stoull(word, nullptr, 0));
-            panic_if(f.size() != 12, "%s bad cal command '%s' (12 fields)",
-                     name(), line);
-            // ISA_defines.scala ISA_EXE: field widths.
-            panic_if(f[1] > mask(6) || f[2] > mask(10) || f[3] > mask(2) ||
-                     f[4] > mask(2) || f[5] > mask(3) || f[6] > mask(3) ||
-                     f[7] > mask(8) || f[8] > 1 || f[9] > 1 || f[10] > 1 ||
-                     f[11] > 1,
-                     "%s cal '%s' does not fit EXE's fields", name(), line);
+        // append(PicFunctionBuilder::exe(
+        //          f[0], static_cast<uint8_t>(f[1]), 2, exe));
+        // }
 
-            ExeParams exe{
-                static_cast<uint16_t>(f[2]), static_cast<uint8_t>(f[3]),
-                static_cast<uint8_t>(f[4]), static_cast<uint8_t>(f[5]),
-                static_cast<uint8_t>(f[6]), static_cast<uint8_t>(f[7]),
-                f[8] != 0, f[9] != 0, f[10] != 0, f[11] != 0};
-            append(PicFunctionBuilder::exe(
-                f[0], static_cast<uint8_t>(f[1]), commandId++, exe));
-        }
         return;
     }
 
     if (trace == "store") {
-
-        append(
-            PicFunctionBuilder::acc(
-                0x00025000,
-                0x00028000,
-                1,
-                2,
-                64,
-                accBitWidthCode));
         append(
             PicFunctionBuilder::store(
-                0x00025000,
-                0x80001F00,
-                8,
-                16,
-                64,
-                2
+                0x08000, // onChipSource
+                0x80001F00, // dramDestination
+                8,          // row
+                16,         // bytesPerRow
+                64,         // rowOffset
+                7           // commandId
+            ));
+        return;
+    }
+    if (trace == "input_stationary") {
+        append(
+            // load L
+            PicFunctionBuilder::load(
+                0x80000000, // dramSource
+                0x02000, // onChipDestination
+                512,          // rows
+                256,          // byte_per_row
+                2560,         // offset
+                1           // commandId
+            ));
+        append(
+            // load R
+            PicFunctionBuilder::load(
+                0x80005000,   // dramSource
+                0x04000,       // onChipDestination
+                256,          // rows
+                64,          // byte_per_row
+                2560,         // offset
+                2           // commandId
+            ));
+        // append(
+        //     // load R
+        //     PicFunctionBuilder::p2sr(
+        //         0x00025000, // dramSource
+        //         0x00028000, // onChipDestination
+        //         256,        // rows
+        //         64,         // byte_per_row
+        //         2560,       // offset
+        //         2,          // commandId
+        //         2,          // buffersPerMat
+        //         2,          // bitWidthMinusOne
+        //         0           // transpose
+        //     ));
+        ExeParams exe {
+            511,    // validRRows
+            2,      // buffersPerMat
+            2,      // calculationsPerMat
+            7,      // firstRBit
+            7,      // leftPrecisionMinusOne
+            255,    // leftBlockRows
+            0,      // signedLeft
+            0,      // signedRightLastBit
+            0,      // accumulator32Bit
+            1       // needsNewLeft
+        };
+        append(
+            PicFunctionBuilder::exe(
+                0x02000,         // leftBase
+                8,              // targetMatId
+                3,              // commandId
+                exe             // params
+            ));
+        append(
+            // load R
+            PicFunctionBuilder::load(
+                0x80008000, // dramSource
+                0x06000,     // onChipDestination
+                256,        // rows
+                64,         // byte_per_row
+                2560,       // offset
+                4           // commandId
+            ));
+        ExeParams exe2 {
+            511,    // validRRows
+            2,      // buffersPerMat
+            2,      // calculationsPerMat
+            7,      // firstRBit
+            7,      // leftPrecisionMinusOne
+            255,    // leftBlockRows
+            0,      // signedLeft
+            0,      // signedRightLastBit
+            0,      // accumulator32Bit
+            1       // needsNewLeft
+        };
+        append(
+            PicFunctionBuilder::exe(
+                0x02000,        // leftBase
+                12,              // targetMatId
+                5,              // commandId
+                exe2            // params
+            ));
+        append(
+            PicFunctionBuilder::acc(
+                0x04000, // onChipSource
+                0x08000, // onChipDestination
+                6,          // commandId
+                2,          // sourceCount
+                64,         // rowCount
+                accBitWidthCode
+            ));
+        append(
+            PicFunctionBuilder::store(
+                0x08000, // onChipSource
+                0x80001F00, // dramDestination
+                8,          // row
+                16,         // bytesPerRow
+                64,         // rowOffset
+                7           // commandId
             ));
         return;
     }

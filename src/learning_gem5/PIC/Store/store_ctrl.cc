@@ -169,10 +169,10 @@ StoreCtrl::processBankFetchEvent()
     bankFetchPort.sendPacket(pkt);
     
     uint16_t mat, bank, array, row;
-    row = ((src >> 3) & 0b111111111);
-    array = (src >> 12) & 0b11;
-    bank = (src >> 14) & 0b11;
-    mat = (src >> 16) & 0b1111;
+    row = (src & 0b111111111);
+    array = (src >> 9) & 0b11;
+    bank = (src >> 11) & 0b11;
+    mat = (src >> 13) & 0b1111;
     DPRINTF(StoreCtrl, "Send bankFetch Request to %d/%d/%d/%d, requesting %u bytes\n", mat, bank, array, row, fetchSize);
 }
 }

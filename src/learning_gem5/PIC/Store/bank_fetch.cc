@@ -95,10 +95,6 @@ BankFetch::MemSidePort::sendPacket(PacketPtr pkt)
     if (sendTimingReq(pkt)) {
         // to dma
         if (picPortID == PICPortID::DMA) {
-            // if (owner->cacheBankPort.needRetry == true) {
-            //     owner->cacheBankPort.sendRetryReq();
-            // }
-            // DPRINTF(BankFetch, "Successfully send request to DMA\n");
             if (owner->alignBlocked && !owner->alignEvent.scheduled()) {
                 DPRINTF(BankFetch, "Wake up align event\n");
                 owner->schedule(owner->alignEvent, owner->clockEdge(Cycles(1)));
@@ -165,8 +161,8 @@ BankFetch::handleRequest(PacketPtr pkt)
     // bank fetch variables
     nextBankAddr = src;
     validNBytes = (final_v_addr > next_page_begin_addr) ? next_page_begin_addr - v_addr_ptr : final_v_addr - v_addr_ptr;
-    startRow = nextBankAddr >> __builtin_ctz(bitlineNum / 8);
-    endRow = (nextBankAddr + validNBytes - 1) >> __builtin_ctz(bitlineNum / 8);
+    startRow = nextBankAddr;
+    endRow = nextBankAddr + ((validNBytes - 1) / (bitlineNum / 8));
     bankRowPtr = startRow;
     rowsReceived = 0;
     DmaReqCnt = ((final_v_addr - 1) >> __builtin_ctz(pageSize)) - (dst >> __builtin_ctz(pageSize)) + 1;
@@ -296,8 +292,8 @@ BankFetch::processAlignEvent()
 
         // validNBytes, startRow, endRow for this page
         validNBytes = (final_v_addr > next_page_begin_addr) ? next_page_begin_addr - v_addr_ptr : final_v_addr - v_addr_ptr;
-        startRow = nextBankAddr >> __builtin_ctz(bitlineNum / 8);
-        endRow = (nextBankAddr + validNBytes - 1) >> __builtin_ctz(bitlineNum / 8);
+        startRow = nextBankAddr;
+        endRow = (nextBankAddr + (validNBytes - 1)  / (bitlineNum / 8));
         bankRowPtr = startRow;
         rowsReceived = 0;
             

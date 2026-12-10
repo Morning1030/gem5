@@ -3,7 +3,10 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include "learning_gem5/PIC/Control/cmd_state_helper.hh"
 #include "learning_gem5/PIC/pic_protocol.hh"
@@ -82,6 +85,15 @@ struct QueryPayload
   bool is_finish;
 };
 
+struct TaskSenderState : public Packet::SenderState
+{
+  uint8_t cmdID;
+  std::optional<uint8_t> matID;
+  
+  TaskSenderState(uint8_t c, std::optional<uint8_t> m = std::nullopt) : cmdID(c), matID(m){}
+};
+
+
 class Scheduler : public ClockedObject
 {
   public:
@@ -98,15 +110,6 @@ class Scheduler : public ClockedObject
     };
 
   private:
-
-    struct Task
-    {
-        QryTabClient clientID;
-        uint8_t cmdID;
-        pic::ModuleID moduleID;
-        PacketPtr pkt;
-    };
-    
 
     // to interact with MMIO request
     class CPUSidePort : public ResponsePort
@@ -144,7 +147,19 @@ class Scheduler : public ClockedObject
         void sendPacket(PacketPtr pkt);
     };
 
-
+    struct Task
+    {
+        QryTabClient clientID;
+        uint8_t cmdID;
+        pic::ModuleID moduleID;
+        PacketPtr pkt;
+        std::vector<uint8_t> deps;  // the cmdID that this task depends on
+        std::vector<uint64_t> read;
+        std::vector<uint64_t> write;
+        bool issued = false;
+        bool done = false;
+    };
+    
     CPUSidePort instPort;
     MemSidePort cacheControllerPort; // cache controller direct port
     MemSidePort loadPort;          // direct load ctrl port
@@ -156,12 +171,13 @@ class Scheduler : public ClockedObject
     MemSidePort accPort;
     MemSidePort switchControllerPort; // switch controller direct port
     MemSidePort cmdStateHelperPort;
-
     RequestorID requestorId;
 
+
     std::deque<PacketPtr> instQueue;
-    std::deque<Task> nextTask;
-    std::deque<Task> nextImmTask;   // switch is immTask
+    std::deque<Task> window;
+    std::unordered_set<uint64_t> doneCmds;
+    Task *selectedTask;
 
     // register file data to store the params
     uint64_t src;                   // SET_SRC
@@ -171,13 +187,12 @@ class Scheduler : public ClockedObject
     uint16_t offset;                // SET_SIZE
 
     PacketPtr paramPkt;
-    Task nextEnqTask;
-    // Task nextImmEnqTask;
-    // bool isImmCmd, isEnqCmd, isQueryCmd;
 
     size_t maxInstQueueSize = 1000; // temporarily set to 1000
 
     TaskState currState;
+    bool loadBusy = false, storeBusy = false, p2sLBusy = false, p2sRBusy = false, p2sRTBusy = false, accBusy = false, switchBusy = false;
+    std::vector<bool> calMatBusy;
     
     // bool idle() const { return currState == TaskState::IDLE; }
     // use when a real downstream reports completion
@@ -185,8 +200,8 @@ class Scheduler : public ClockedObject
 
     EventFunctionWrapper decodeEvent;
     EventFunctionWrapper prepareTaskEvent;
-    EventFunctionWrapper enqueEvent;
-    EventFunctionWrapper setCmdEvent;
+    // EventFunctionWrapper enqueEvent;
+    // EventFunctionWrapper setCmdEvent;
     
     EventFunctionWrapper triggerEvent;
     EventFunctionWrapper loadEvent;
@@ -200,8 +215,8 @@ class Scheduler : public ClockedObject
 
     void processDecodeEvent();
     void processPrepareTaskEvent();
-    void processEnqueEvent();
-    void processSetCmdEvent();
+    // void processEnqueEvent();
+    // void processSetCmdEvent();
     void processTriggerEvent();
     void processLoadEvent();
     void processStoreEvent();
@@ -211,7 +226,36 @@ class Scheduler : public ClockedObject
     void processCalEvent();
     void processAccEvent();
     void processSwitchEvent();  
-    // void scheduleDecodeIfNeeded();
+
+    bool depsDone(Task t) {
+      for (uint8_t d : t.deps) {
+        for (Task& w : window) {
+          if (w.cmdID == d) {
+            if (!w.done) return false;
+            break;
+          }
+        }
+      }
+      return true;
+    }
+    bool unitBusy(Task t) {
+      switch (t.moduleID) {
+        case pic::ModuleID::LOAD: return loadBusy;
+        case pic::ModuleID::STORE: return storeBusy;
+        case pic::ModuleID::P2S_L: return p2sLBusy;
+        case pic::ModuleID::P2S_R: return p2sRBusy;
+        case pic::ModuleID::P2S_R_T: return p2sRTBusy;
+        case pic::ModuleID::CAL: {
+            TaskSenderState* tss = t.pkt->findNextSenderState<TaskSenderState>();
+            if (tss->matID.has_value()) return calMatBusy[tss->matID.value()];
+            else panic("There's not matID in this Task\n");
+        }
+        case pic::ModuleID::ACC: return accBusy;
+        case pic::ModuleID::SWITCH: return switchBusy;
+        default:
+          panic("cannot recognize module ID\n");
+      }
+    }
 
   public:
     Scheduler(const SchedulerParams &params);
