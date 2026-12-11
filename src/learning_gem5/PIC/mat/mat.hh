@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -28,7 +29,8 @@ namespace gem5
  * client, one fetch in flight across the whole cache at a time -- see
  * AutoLoadL.hh).
  *
- * MatSetUpRouter delivers Scheduler CAL commands through startCal().
+ * MatSetUpRouter delivers Scheduler CAL commands through startCal() and
+ * hears back through the done listener when the job is over.
  */
 class Mat : public ClockedObject
 {
@@ -95,6 +97,8 @@ class Mat : public ClockedObject
     const unsigned bankIndex;
     const unsigned way;
     PICLLCTags *tags;  // may be nullptr -- busy reporting is then skipped
+    /** Called once when a CAL job finishes; empty = nobody listens. */
+    std::function<void()> doneListener;
 
     bool requestVec();
     bool responseVec();
@@ -116,6 +120,14 @@ class Mat : public ClockedObject
 
     /** One Scheduler EXE's set-up, delivered by MatSetUpRouter. */
     void startCal(const mat_fsm::SetUpIO &cmd);
+
+    /**
+     * Scala: Mat.scala io.busy going from busy to idle, which
+     * CMD_resolver_new's EXE Finish tracker (L720-791) watches to mark the
+     * EXE finished. @p listener runs once at the end of every CAL job.
+     */
+    void setDoneListener(std::function<void()> listener)
+    { doneListener = std::move(listener); }
 };
 
 } // namespace gem5

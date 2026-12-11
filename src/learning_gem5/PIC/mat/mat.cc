@@ -261,6 +261,10 @@ Mat::processTick()
                "dropped while busy\n", name(), bankIndex, way, loads,
                (unsigned long long)fsm.datapath().vecBuf(),
                (unsigned long long)mSum, droppedArrayAccesses);
+        // Scala: io.busy falls here (Controller back in main_idle) -- tell
+        // MatSetUpRouter, which answers the EXE now.
+        if (doneListener)
+            doneListener();
         exitSimLoop("Mat finished");
         return;
     }

@@ -13,16 +13,19 @@
 # which is one bank over, so source s is exactly Mat (way 1, bank s)'s M.
 # The sums go to way 3, bank 0.
 #
-# The four EXEs go out back to back. MatSetUpRouter answers an EXE as soon
-# as the Mat has its set-up, and the Scheduler then takes the next command,
-# so all four Mats compute at the same time and their L fetches share
-# AutoLoadL and the arbiter.
+# The four EXEs go out back to back. The Scheduler keeps a busy flag per
+# Mat, not one for all CAL, so it issues each EXE as soon as its own Mat is
+# free; MatSetUpRouter answers an EXE only when that Mat finishes. So all
+# four Mats compute at the same time and their L fetches share AutoLoadL
+# and the arbiter.
 #
 # Before ACC there is a 'wait'. It stands in for the waitEnqCmdFree() an
 # RTL program calls there (ACC_test/main.c): ACC must not read a Mat that
 # is still computing, because a busy Mat drops every array access
-# (Mat.scala arrayCacheMode). gem5 cannot do the QUERY yet: nothing marks
-# an EXE finished in CmdStateHelper.
+# (Mat.scala arrayCacheMode). The Scheduler does hold ACC back until the
+# CALs it depends on are done, but its ACC -> CAL check only matches
+# source 0 (src, src + 8192), not every source at src + s * 2048, so
+# without the wait ACC can still read Mats 1..3 while they compute.
 #
 # Run from the gem5 root (case from cal_test_data.CASES: u16, u16_multi,
 # s32, big; default u16):

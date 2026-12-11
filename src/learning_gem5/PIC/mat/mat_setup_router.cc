@@ -11,7 +11,8 @@ namespace gem5
 
 // Scala: BanksShell.scala L84-89 / Bank.scala L63-65 -- the matID each Mat
 // answers to on set_up_addr. gem5 only: built once here instead of the
-// RTL's per-bank / per-Mat comparators.
+// RTL's per-bank / per-Mat comparators. Each Mat also reports its finish
+// here (RTL: CMD_resolver_new EXE Finish tracker polls every Mat's busy).
 MatSetUpRouter::MatSetUpRouter(const MatSetUpRouterParams &params) :
     ClockedObject(params),
     cmdPort(params.name + ".cmd_side", this),
@@ -25,6 +26,7 @@ MatSetUpRouter::MatSetUpRouter(const MatSetUpRouterParams &params) :
         fatal_if(!matById.emplace(id, mat).second,
                  "%s: two Mats have matID %u (bank %u way %u)", name(), id,
                  mat->bank(), mat->wayIndex());
+        mat->setDoneListener([this, id] { matDone(id); });
     }
 }
 
@@ -39,12 +41,10 @@ MatSetUpRouter::getPort(const std::string &if_name, PortID idx)
 // Scala: BanksShell.scala L84-99 + Bank.scala L63-76 -- decode set_up_addr
 // into (bank, Mat), hand that Mat the set-up and pulse its exec. The
 // CalPayload -> SetUpIO field mapping is CMD_resolver_new.enq_EXE's.
+// The EXE is kept until that Mat finishes (matDone answers it).
 bool
 MatSetUpRouter::handleCmd(PacketPtr pkt)
 {
-    // The Scheduler sends the next EXE only after this one's response.
-    panic_if(pendingResp != nullptr, "%s: EXE while the last one's "
-             "response is still pending", name());
     panic_if(!pkt->isWrite() || pkt->getSize() != sizeof(CalPayload),
              "%s: expected a %zu-byte CalPayload write, got %s", name(),
              sizeof(CalPayload), pkt->print());
@@ -57,6 +57,11 @@ MatSetUpRouter::handleCmd(PacketPtr pkt)
     fatal_if(it == matById.end(), "%s: EXE to matID %u (bank %u way %u), "
              "no such Mat", name(), matId, matId % numBanks,
              matId / numBanks);
+    // The Scheduler holds a Mat's next EXE until this one's response
+    // (calMatBusy), so a second one here is a Scheduler bug.
+    panic_if(inFlight.count(matId), "%s: EXE to matID %u (bank %u way %u) "
+             "while its last EXE is still running", name(), matId,
+             matId % numBanks, matId / numBanks);
 
     mat_fsm::SetUpIO setUp;
     setUp.exec = true;
@@ -80,21 +85,43 @@ MatSetUpRouter::handleCmd(PacketPtr pkt)
             matId, it->second->bank(), it->second->wayIndex());
     it->second->startCal(setUp);
 
-    pkt->makeResponse();
-    pendingResp = pkt;
-    schedule(respEvent, nextCycle());
+    inFlight.emplace(matId, pkt);
     return true;
 }
 
-// gem5 only: send the EXE's response to the Scheduler, or hold it until
-// the Scheduler retries.
+// Scala: CMD_resolver_new EXE Finish tracker (L720-791), state
+// set_finish_exe -- the Mat's busy fell, so its EXE is finished. gem5:
+// answer the EXE with the same packet, so the Scheduler gets back its
+// TaskSenderState (cmdID, matID).
+void
+MatSetUpRouter::matDone(unsigned matId)
+{
+    auto it = inFlight.find(matId);
+    panic_if(it == inFlight.end(), "%s: matID %u finished, but no EXE from "
+             "this router was running on it", name(), matId);
+    PacketPtr pkt = it->second;
+    inFlight.erase(it);
+
+    DPRINTF(MatBank, "%s: matID %u finished, answering its EXE\n", name(),
+            matId);
+    pkt->makeResponse();
+    respQueue.push_back(pkt);
+    if (!respBlocked && !respEvent.scheduled())
+        schedule(respEvent, nextCycle());
+}
+
+// gem5 only: send the oldest finished EXE's response to the Scheduler, one
+// per cycle, or hold it until the Scheduler retries.
 void
 MatSetUpRouter::sendResp()
 {
-    if (cmdPort.sendTimingResp(pendingResp))
-        pendingResp = nullptr;
-    else
+    if (!cmdPort.sendTimingResp(respQueue.front())) {
         respBlocked = true;
+        return;
+    }
+    respQueue.pop_front();
+    if (!respQueue.empty())
+        schedule(respEvent, nextCycle());
 }
 
 // gem5 only: the Scheduler can take the held response now.
