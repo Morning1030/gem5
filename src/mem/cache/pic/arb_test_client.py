@@ -30,3 +30,9 @@ class ArbTestClient(ClockedObject):
     print_reads = Param.Bool(
         False, "Print every checked read (address, value) to stdout"
     )
+    resend_delay = Param.Cycles(
+        0,
+        "Cycles from a retry to the resend; 0 = resend inside the retry "
+        "(a client that answers late, to test AccessBankArb releasing the "
+        "grant)",
+    )

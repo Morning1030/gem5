@@ -50,7 +50,7 @@
 #   MatBank      per-Mat activity; "dropped" = an access hit a busy Mat
 #   Scheduler    when each command is decoded and dispatched
 #   Accumulator  ACC reads/writes
-#   PICBankArb   arbiter queue ("queue N, max M")
+#   PICBankArb   arbiter round-robin: who waits, who is granted, who fires
 #
 # Files in the output directory:
 #   cal_acc_input.txt     -- the program, where every Mat's data is

@@ -68,6 +68,10 @@ class BankFetch : public ClockedObject {
         uint8_t offset;
 
         std::deque<PacketPtr> bankFetchAtomicQueue;
+        // gem5 only: AccessBankArb refused the queue head (RTL valid high,
+        // ready low). Do not resend until its retry, which is this
+        // client's round-robin grant.
+        bool cbWaitingRetry = false;
         std::vector<uint8_t> cacheBankData;
 
         EventFunctionWrapper pageFetchEvent;

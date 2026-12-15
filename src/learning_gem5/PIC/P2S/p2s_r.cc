@@ -129,11 +129,13 @@ P2S_R::MemSidePort::recvReqRetry()
         sendPacket(pkt);
         // might fail again, wait for another req retry
     }
-    // retry req from cache bank, start writeEvent again from cache write queue
+    // gem5 only: AccessBankArb's retry is this engine's round-robin grant
+    // (Scala: RRArbiter in(P2S_R).ready). Resend the queue head right now,
+    // so it fires in this cycle as in the RTL; waiting a cycle would leave
+    // the reserved grant unused.
     else if (this->picPortID == PICPortID::CB){
-        if (!owner->writeEvent.scheduled()) {
-            owner->schedule(owner->writeEvent, owner->clockEdge(Cycles(1)));
-        }
+        owner->cbWaitingRetry = false;
+        owner->processWriteEvent();
     }
     else {
         DPRINTF(P2S_R, "Unknown port id!\n");
@@ -371,19 +373,27 @@ P2S_R::processBitSliceEvent() {
     }
 }
 
+// Scala: P2S_R_ctl, io.accessArray.valid := is_queue_has_val &
+// (deq_state===write_array); on io.accessArray.fire the queue head is
+// dequeued (L405-423). Present the write-queue head to AccessBankArb.
+// Refused = valid held: wait for the arbiter's retry (cbWaitingRetry)
+// instead of resending.
 void
 P2S_R::processWriteEvent() {
-    if (!bitSliceQueue.empty()) {
-        PacketPtr pkt = bitSliceQueue.front();
-        bool success = cacheBankPort.sendTimingReq(pkt);
-        if (success) {
-            bitSliceQueue.pop_front();
-            ++writesInFlight;
+    if (cbWaitingRetry || bitSliceQueue.empty())
+        return;
+
+    PacketPtr pkt = bitSliceQueue.front();
+    if (cacheBankPort.sendTimingReq(pkt)) {
+        bitSliceQueue.pop_front();
+        ++writesInFlight;
+        // Called from the retry callback, the next cycle's event may
+        // already be scheduled by processBitSliceEvent().
+        if (!writeEvent.scheduled())
             schedule(writeEvent, clockEdge(Cycles(1)));
-        }
-        else {
-            // p2s is stalled, need to wait for cache bank notify to retry
-        }
+    } else {
+        cbWaitingRetry = true;
+        DPRINTF(P2S_R, "Cache bank arbiter refused, waiting for retry.\n");
     }
 }
 

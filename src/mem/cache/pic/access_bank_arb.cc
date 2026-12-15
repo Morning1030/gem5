@@ -1,5 +1,6 @@
 #include "mem/cache/pic/access_bank_arb.hh"
 
+#include <algorithm>
 #include <cstring>
 
 #include "base/intmath.hh"
@@ -52,16 +53,21 @@ clientName(unsigned clientId)
 }
 } // namespace
 
+// Scala: AccessBank_Arb (bankAccessScheduler.scala:31-67) -- one RRArbiter
+// over numAccessCacheClient(=7) Decoupled request inputs, state access.
 AccessBankArb::AccessBankArb(const Params &p)
     : ClockedObject(p),
+      reqValid(kNumBankArbClients, false),
       bankReadyVec(p.num_banks, true),
       requestorId(p.system->getRequestorId(this)),
       matsPerBank(p.mats_per_bank),
       firstPicMat(p.first_pic_mat),
       bankBits(floorLog2(p.num_banks)),
-      // Runs after the clients' same-cycle requests are queued.
+      // Last in its tick, so every client that requests in a cycle is
+      // already valid when round-robin picks.
       tickEvent([this]{ processTickEvent(); }, name() + ".tickEvent", false,
-                Event::Progress_Event_Pri)
+                Event::Progress_Event_Pri),
+      stats(this)
 {
     fatal_if(p.num_banks == 0 || !isPowerOf2(p.num_banks),
              "AccessBankArb: num_banks must be a non-zero power of 2");
@@ -130,16 +136,36 @@ AccessBankArb::getPort(const std::string &if_name, PortID idx)
     return ClockedObject::getPort(if_name, idx);
 }
 
+AccessBankArb::ArbStats::ArbStats(AccessBankArb *arb)
+    : statistics::Group(arb),
+      ADD_STAT(grants, statistics::units::Count::get(),
+               "Requests fired (round-robin grants), per client"),
+      ADD_STAT(refusals, statistics::units::Count::get(),
+               "Requests refused while waiting for a grant, per client"),
+      ADD_STAT(releasedReservations, statistics::units::Count::get(),
+               "Grants reserved for a client that did not resend by the "
+               "next cycle's arbitration"),
+      ADD_STAT(blocks, statistics::units::Count::get(),
+               "Fired requests that had to wait in Block (bank busy or "
+               "Mat refused)")
+{
+    grants.init(kNumBankArbClients);
+    refusals.init(kNumBankArbClients);
+    for (unsigned i = 0; i < kNumBankArbClients; ++i) {
+        grants.subname(i, clientName(i));
+        refusals.subname(i, clientName(i));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ClientPort
 // ---------------------------------------------------------------------------
 
-// gem5 only: Scala io.request(clientId).ready is always true here -- every
-// request is queued on arrival.
+// Scala: io.request(clientId) -> RRArbiter in(clientId).
 bool
 AccessBankArb::ClientPort::recvTimingReq(PacketPtr pkt)
 {
-    return owner->enqueue(pkt, clientId);
+    return owner->handleRequest(pkt, clientId);
 }
 
 // gem5 only: response back-pressure. Keep responses in order behind any
@@ -171,7 +197,7 @@ AccessBankArb::ClientPort::getAddrRanges() const
 }
 
 // ---------------------------------------------------------------------------
-// Request queue
+// Request side: valid / ready
 // ---------------------------------------------------------------------------
 
 // gem5 only: the client packet formats. P2S and ReadPostProcess send a
@@ -223,123 +249,251 @@ AccessBankArb::toReqPackage(unsigned clientId, PacketPtr pkt) const
     return req;
 }
 
-// gem5 only: replaces the RTL RRArbiter input side. The request joins the
-// one FIFO in arrival order; the client never has to retry.
+// Scala: RRArbiter in(clientId).ready = out.ready (state access) &&
+// grant(clientId); fire = valid && ready. gem5: the grant is decided once
+// per cycle by grantNext(), so a request is accepted only from the client
+// the grant is reserved for, and only once per cycle. Everyone else is
+// refused and remembered as valid; the packet stays with the client until
+// its retry.
 bool
-AccessBankArb::enqueue(PacketPtr pkt, unsigned clientId)
+AccessBankArb::handleRequest(PacketPtr pkt, unsigned clientId)
 {
     const ReqPackage req = toReqPackage(clientId, pkt);
-    reqQueue.push_back({clientId, pkt, req});
-    if (reqQueue.size() > maxQueueDepth)
-        maxQueueDepth = reqQueue.size();
 
-    DPRINTF(PICBankArb, "AccessBankArb: queued %s %s addr=%#x "
-            "(queue %d, max %d)\n", clientName(clientId),
-            req.optype == AccessArrayType::READ ? "read" : "write",
-            req.addr, reqQueue.size(), maxQueueDepth);
+    if (state == ArbState::Access && reservedClient == clientId && !fired) {
+        // RTL fire. The access is issued by the tick after this returns,
+        // so the client sees sendTimingReq return true before any ACK.
+        reservedClient.reset();
+        fired = FiredReq{clientId, pkt, req};
+        ++stats.grants[clientId];
+        DPRINTF(PICBankArb, "AccessBankArb: %s fired %s addr=%#x\n",
+                clientName(clientId),
+                req.optype == AccessArrayType::READ ? "read" : "write",
+                req.addr);
+        if (!inTick)
+            scheduleTick();
+        return true;
+    }
 
-    scheduleTick();
-    return true;
+    ++stats.refusals[clientId];
+    if (!reqValid[clientId]) {
+        reqValid[clientId] = true;
+        DPRINTF(PICBankArb, "AccessBankArb: %s waits for a grant "
+                "(%s addr=%#x)\n", clientName(clientId),
+                req.optype == AccessArrayType::READ ? "read" : "write",
+                req.addr);
+    }
+    // A request made from inside the tick (a client answering an ACK) is
+    // seen by the next cycle's arbitration, which the tick schedules.
+    if (!inTick)
+        scheduleTick();
+    return false;
 }
 
 void
 AccessBankArb::scheduleTick()
 {
     if (!tickEvent.scheduled()) {
-        // At most one head per cycle: if this cycle's tick already ran,
-        // the next one is on the next edge.
+        // At most one arbitration per cycle: if this cycle's tick already
+        // ran, the next one is on the next edge.
         const Tick when = clockEdge();
         schedule(tickEvent, lastTick && when <= *lastTick ?
                  clockEdge(Cycles(1)) : when);
     }
 }
 
-// Scala: AccessBank_Arb, states access/block (bankAccessScheduler.scala
-// :95-125) -- the access goes out only when its bank's mem_ready is set; a
-// blocked access holds everything behind it. gem5 only: the access is the
-// FIFO head instead of an RRArbiter grant.
+// ---------------------------------------------------------------------------
+// One clock edge
+// ---------------------------------------------------------------------------
+
+// Scala: AccessBank_Arb switch(state) (bankAccessScheduler.scala:95-127),
+// once per cycle, after every client's request of this cycle is in.
 void
 AccessBankArb::processTickEvent()
 {
     lastTick = curTick();
-    if (reqQueue.empty())
+    inTick = true;
+
+    if (state == ArbState::Block) {
+        tryFinishBlock();
+    } else {
+        // gem5 only: a reserved client that did not resend by now loses
+        // its grant, and round-robin picks the next valid client.
+        if (reservedClient && !fired && reservedAt < curTick()) {
+            const unsigned c = *reservedClient;
+            DPRINTF(PICBankArb, "AccessBankArb: %s did not resend, "
+                    "grant released\n", clientName(c));
+            if (!(warnedRelease & (1u << c))) {
+                warnedRelease |= 1u << c;
+                warn("AccessBankArb: %s did not resend by the cycle after "
+                     "its retry, so its grant went to the next client. A "
+                     "client that always resends that late never gets "
+                     "through; resend inside recvReqRetry.",
+                     clientName(c));
+            }
+            ++stats.releasedReservations;
+            reservedClient.reset();
+        }
+        if (!fired && !reservedClient)
+            grantNext();    // the winner usually fires right in here
+        if (fired)
+            issueFired();
+    }
+
+    inTick = false;
+
+    // Next cycle, while anything is outstanding: a valid client, a grant
+    // not used yet, or a Block polling its bank (a Block waiting for a
+    // Mat retry is woken up by matRetry()).
+    const bool anyValid =
+        std::any_of(reqValid.begin(), reqValid.end(),
+                    [](bool v) { return v; });
+    const bool blockPolls = state == ArbState::Block &&
+                            !(heldMatPkt && !heldRetryReady);
+    if ((anyValid || reservedClient || blockPolls) &&
+        !tickEvent.scheduled()) {
+        schedule(tickEvent, clockEdge(Cycles(1)));
+    }
+}
+
+// Scala: RRArbiter (chisel3.util) -- the first valid input after lastGrant,
+// wrapping around. gem5: reserve the grant for it and send it -- only it --
+// a retry, so its resend is the one fire of this cycle.
+void
+AccessBankArb::grantNext()
+{
+    const unsigned n = clientPorts.size();
+    for (unsigned i = 1; i <= n; ++i) {
+        const unsigned idx = (lastGranted + i) % n;
+        if (!reqValid[idx])
+            continue;
+        // Its retry goes out now, so it is no longer owed one.
+        reqValid[idx] = false;
+        reservedClient = idx;
+        reservedAt = curTick();
+        DPRINTF(PICBankArb, "AccessBankArb: round-robin grants %s, "
+                "retry\n", clientName(idx));
+        clientPorts[idx].sendRetryReq();
         return;
+    }
+}
 
-    const QueuedReq &head = reqQueue.front();
-    const unsigned bankId = arrayAddrToBankFn(head.req.addr);
+// Scala: state access, when(arbiter.io.out.fire) -- req_reg := bits,
+// chosenID := chosen; canAccess = mem_ready(bank): cache_enable this cycle,
+// else state := block.
+void
+AccessBankArb::issueFired()
+{
+    const FiredReq f = *fired;
+    fired.reset();
+    lastGranted = f.clientId;   // RRArbiter lastGrant := chosen on fire
 
+    const unsigned bankId = arrayAddrToBankFn(f.req.addr);
     if (!bankReadyVec[bankId]) {
-        // Scala: state block, io.mem_ready(bankID) low. Poll every cycle;
-        // CacheController does not notify when the bank frees up.
-        DPRINTF(PICBankArb, "AccessBankArb: bank %u busy, %s waits at the "
-                "head\n", bankId, clientName(head.clientId));
-        if (!tickEvent.scheduled())
-            schedule(tickEvent, clockEdge(Cycles(1)));
+        DPRINTF(PICBankArb, "AccessBankArb: bank %u busy, %s waits in "
+                "Block\n", bankId, clientName(f.clientId));
+        enterBlock(f, bankId);
+        return;
+    }
+    if (!sendToMat(f, bankId)) {
+        enterBlock(f, bankId);
+        return;
+    }
+    landed(f);
+}
+
+// Scala: state := block, if_block := true -- req_reg keeps the request and
+// out.ready stays low until it lands.
+void
+AccessBankArb::enterBlock(const FiredReq &f, unsigned bankId)
+{
+    state = ArbState::Block;
+    blocked = f;
+    blockedBankId = bankId;
+    ++stats.blocks;
+}
+
+// Scala: state block -- when(selected_bank_ready_state): cache_enable,
+// state := access. out.ready was low this cycle, so nobody fires in it;
+// arbitration resumes on the next cycle.
+void
+AccessBankArb::tryFinishBlock()
+{
+    if (!bankReadyVec[blockedBankId]) {
+        // Scala: mem_ready low. Poll every cycle; CacheController does not
+        // notify when the bank frees up.
         return;
     }
 
     if (heldMatPkt) {
-        // The Mat refused the head earlier; matRetry() reschedules us.
+        // gem5 only: the Mat refused the access earlier; resend on its
+        // retry.
         if (!heldRetryReady)
             return;
         heldRetryReady = false;
         if (!matPorts[heldMatIdx].sendTimingReq(heldMatPkt))
             return;
         DPRINTF(PICBankArb, "AccessBankArb: Mat[%u] took the held %s "
-                "access\n", heldMatIdx, clientName(head.clientId));
+                "access\n", heldMatIdx, clientName(blocked.clientId));
         heldMatPkt = nullptr;
-    } else if (!issueHead(head, bankId)) {
+    } else if (!sendToMat(blocked, blockedBankId)) {
         return;
     }
 
-    // The head reached its Mat: a write is ACKed now, a read is answered
-    // when the Mat's data comes back (handleMatResponse). Pop first: the
-    // client may send its next request from inside the ACK.
-    const QueuedReq done = head;
-    reqQueue.pop_front();
-    if (done.req.optype == AccessArrayType::WRITE || matPorts.empty())
-        respond(done.clientId, done.pkt, nullptr);
-
-    // A request queued during the ACK has already scheduled the next tick.
-    if (!reqQueue.empty() && !tickEvent.scheduled())
-        schedule(tickEvent, clockEdge(Cycles(1)));
+    state = ArbState::Access;
+    DPRINTF(PICBankArb, "AccessBankArb: %s landed, leaving Block\n",
+            clientName(blocked.clientId));
+    landed(blocked);
 }
 
+// Scala: io.cache_enable / cache_write / cache_addr / cache_data_to_bank.
+// gem5 only: the bank access is a packet to the addressed Mat.
 bool
-AccessBankArb::issueHead(const QueuedReq &head, unsigned bankId)
+AccessBankArb::sendToMat(const FiredReq &f, unsigned bankId)
 {
     // Stub mode (no Mats connected): nothing to write or read.
     if (matPorts.empty())
         return true;
 
-    const unsigned idx = matIndex(head.req.addr, bankId);
+    const unsigned idx = matIndex(f.req.addr, bankId);
     panic_if(idx >= matPorts.size(), "AccessBankArb: Mat index %u out of "
              "range (%d Mats)", idx, matPorts.size());
 
-    const bool isRead = (head.req.optype == AccessArrayType::READ);
+    const bool isRead = (f.req.optype == AccessArrayType::READ);
     RequestPtr r = std::make_shared<Request>(
-        head.req.addr & kWithinMatMask, sizeof(uint64_t), 0, requestorId);
+        f.req.addr & kWithinMatMask, sizeof(uint64_t), 0, requestorId);
     PacketPtr pkt = new Packet(r, isRead ? MemCmd::ReadReq
                                          : MemCmd::WriteReq);
     pkt->allocate();
     if (!isRead) {
         pkt->setData(
-            reinterpret_cast<const uint8_t *>(&head.req.dataWrittenToBank));
+            reinterpret_cast<const uint8_t *>(&f.req.dataWrittenToBank));
     }
-    pkt->pushSenderState(new ArbMatSenderState(head.clientId, head.pkt));
+    pkt->pushSenderState(new ArbMatSenderState(f.clientId, f.pkt));
 
     DPRINTF(PICBankArb, "AccessBankArb: %s -> Mat[%u] %s\n",
-            clientName(head.clientId), idx, pkt->print());
+            clientName(f.clientId), idx, pkt->print());
 
     if (!matPorts[idx].sendTimingReq(pkt)) {
-        DPRINTF(PICBankArb, "AccessBankArb: Mat[%u] refused, the head "
-                "waits for its retry\n", idx);
+        DPRINTF(PICBankArb, "AccessBankArb: Mat[%u] refused, %s waits in "
+                "Block for its retry\n", idx, clientName(f.clientId));
         heldMatPkt = pkt;
         heldMatIdx = idx;
         heldRetryReady = false;
         return false;
     }
     return true;
+}
+
+// gem5 only (the RTL has no write ACK; fire means done): a write is ACKed
+// once its Mat has it, so an ACK means the data is in the array. A read is
+// answered by handleMatResponse() with the Mat's data (Scala:
+// dataReadValid(chosenID) := RegNext(readHappen)); stub mode reads zero.
+void
+AccessBankArb::landed(const FiredReq &f)
+{
+    if (f.req.optype == AccessArrayType::WRITE || matPorts.empty())
+        respond(f.clientId, f.pkt, nullptr);
 }
 
 void
@@ -374,6 +528,8 @@ AccessBankArb::matIndex(uint32_t addr, unsigned bankId) const
     return (matId - firstPicMat) * bankReadyVec.size() + bankId;
 }
 
+// Scala: io.dataReadFromBank / dataReadValid(chosenID) -- the Mat's read
+// data goes back to the client that asked for it.
 bool
 AccessBankArb::handleMatResponse(PacketPtr pkt)
 {
@@ -386,6 +542,7 @@ AccessBankArb::handleMatResponse(PacketPtr pkt)
     return true;
 }
 
+// gem5 only: the Mat that refused the Block access can take it now.
 void
 AccessBankArb::matRetry(int idx)
 {
