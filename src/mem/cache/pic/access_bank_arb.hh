@@ -4,27 +4,36 @@
  * Clients: 0 LoadPostProcess, 1 BankFetch, 2 ACC,
  * 3 AutoLoadVec, 4 P2S_L, 5 P2S_R, 6 P2S_R_T.
  *
- * gem5 only: the RTL RRArbiter and its per-client valid/ready handshake are
- * replaced by ONE request FIFO. recvTimingReq on every client port always
- * returns true: the request is queued in arrival order and no client ever
- * waits for a grant or gets a retry. Each cycle the head of the FIFO goes to
- * its Mat, so the bank side still sees at most one access per cycle, as in
- * the RTL.
+ * Arbitration, as in the RTL (RRArbiter + state access/block):
  *
- * Head-of-line wait (RTL state block): if the head's bank is in use by the
- * cache path (setBankReady) or its Mat refuses the access, the head stays at
- * the front and nothing behind it moves until it lands.
+ *  - A client presents a request with sendTimingReq. Unless round-robin has
+ *    reserved this cycle's grant for that client, the request is refused and
+ *    only the client's valid bit is remembered; the packet stays with the
+ *    client (RTL: valid held while ready is low).
+ *  - Once per cycle, after every client has had its chance to request
+ *    (tickEvent runs at Progress_Event_Pri, last in the tick), round-robin
+ *    picks the next valid client after lastGranted, reserves the grant for
+ *    it and sends it -- and only it -- a retry. Its resend from inside the
+ *    retry callback is accepted (RTL fire) in the same tick, so it fires in
+ *    the same cycle as in the RTL, and a retry is never refused.
+ *  - A reserved client that has not resent by the next cycle's arbitration
+ *    loses the reservation, and round-robin picks the next valid client.
+ *  - The fired request goes to its Mat in that same cycle if its bank is
+ *    ready (setBankReady). Otherwise, or if the Mat refuses it, the arbiter
+ *    is in Block: nobody else fires until that request lands, and the cycle
+ *    it lands grants nobody (RTL: state block -> access).
  *
- * Responses: a WRITE is ACKed when its Mat accepts it, so an ACK means the
- * data is in the array; a client that counts ACKs knows when every write it
- * sent has landed. A READ is answered with the Mat's data. With one FIFO,
- * a read queued after a write to the same word always sees that write.
+ * Responses (gem5 only; the RTL has no write ACK, fire means done): a WRITE
+ * is ACKed when its Mat accepts it, so an ACK means the data is in the array
+ * (P2S counts ACKs to know when it is done). A READ is answered with the
+ * Mat's data. Both are sent only after the client's sendTimingReq has
+ * returned true.
  *
  * Request fields are {addr:17, optype:1, writeData:64} in RTL. Addr layout:
  * [mat_in_bank:4 | bank:2 | array_in_mat:2 | wordline:9]. Mat ports are
  * indexed (mat_in_bank - first_pic_mat) * num_banks + bank and receive
  * only the 11-bit within-Mat word index. Without Mat ports (stub mode),
- * writes are ACKed and reads return zero when they reach the head.
+ * writes are ACKed and reads return zero when they fire.
  */
 
 #ifndef __MEM_CACHE_PIC_ACCESS_BANK_ARB_HH__
@@ -36,6 +45,7 @@
 #include <optional>
 #include <vector>
 
+#include "base/statistics.hh"
 #include "mem/cache/pic/pic_dpm_types.hh"
 #include "mem/packet.hh"
 #include "mem/port.hh"
@@ -158,31 +168,58 @@ class AccessBankArb : public ClockedObject
         void recvRangeChange() override { }
     };
 
-    /** One queued client request: the client's own packet (answered when
-     *  the access lands) and the decoded RTL request fields. */
-    struct QueuedReq
+    /** Scala: AccessBank_Arb state -- access: RRArbiter out.ready is high;
+     *  block: the fired request waits for its bank, nobody fires. */
+    enum class ArbState
     {
-        unsigned clientId;
-        PacketPtr pkt;
+        Access,
+        Block
+    };
+
+    /** A fired request (Scala: req_reg + chosenID): the client's own packet,
+     *  answered when the access lands, and the decoded RTL fields. */
+    struct FiredReq
+    {
+        unsigned clientId = 0;
+        PacketPtr pkt = nullptr;
         ReqPackage req;
     };
 
     /** gem5 only: decode a client packet into the RTL request fields. */
     ReqPackage toReqPackage(unsigned clientId, PacketPtr pkt) const;
 
-    /** gem5 only: queue a client request; never refuses. */
-    bool enqueue(PacketPtr pkt, unsigned clientId);
+    /** Scala: io.request(clientId).valid/ready. True only for the client
+     *  round-robin reserved this cycle's grant for (RTL fire). */
+    bool handleRequest(PacketPtr pkt, unsigned clientId);
 
     /** Run processTickEvent this cycle if it has not run yet, else next. */
     void scheduleTick();
 
-    /** Scala: AccessBank_Arb state access/block -- send the FIFO head to
-     *  its Mat once its bank is ready; one head per cycle. */
+    /** One arbiter clock edge: Block, or release / grant / issue. */
     void processTickEvent();
 
-    /** Send @p head to its Mat. False: the Mat refused, the packet is held
-     *  and the head waits for the Mat's retry. */
-    bool issueHead(const QueuedReq &head, unsigned bankId);
+    /** Scala: RRArbiter -- pick the next valid client after lastGranted,
+     *  reserve the grant for it and send it a retry. */
+    void grantNext();
+
+    /** Scala: state access, when(arbiter.io.out.fire) -- send the fired
+     *  request to its Mat, or go to Block. */
+    void issueFired();
+
+    /** Scala: state access -> block (req_reg holds the request). */
+    void enterBlock(const FiredReq &f, unsigned bankId);
+
+    /** Scala: state block -- land the held request once its bank is ready
+     *  and its Mat takes it; then back to access. */
+    void tryFinishBlock();
+
+    /** Send @p f to its Mat. False: the Mat refused, the packet is held in
+     *  heldMatPkt until the Mat's retry. */
+    bool sendToMat(const FiredReq &f, unsigned bankId);
+
+    /** The access reached its Mat: ACK a write now; a read is answered
+     *  when the Mat's data comes back (zeros in stub mode). */
+    void landed(const FiredReq &f);
 
     /** Answer the client: ACK a write, or fill in a read's data. */
     void respond(unsigned clientId, PacketPtr pkt, const uint8_t *readData);
@@ -193,20 +230,34 @@ class AccessBankArb : public ClockedObject
     /** Mat answered an access. */
     bool handleMatResponse(PacketPtr pkt);
 
-    /** The Mat holding the refused head can take it now. */
+    /** The Mat holding the refused access can take it now. */
     void matRetry(int idx);
 
     /** Indexed by BankArbClient. */
     std::vector<ClientPort> clientPorts;
     std::vector<MatSidePort> matPorts;
 
-    /** gem5 only: every accepted request, oldest first. */
-    std::deque<QueuedReq> reqQueue;
-    /** Largest reqQueue length seen, for the debug trace. */
-    size_t maxQueueDepth = 0;
+    /** Scala: io.request(i).valid -- client i was refused and has not been
+     *  sent its retry yet. */
+    std::vector<bool> reqValid;
+    /** Scala: RRArbiter lastGrant, updated on fire. The RTL register has
+     *  no reset value; 0 here, so clients 1..6 come before 0 at first. */
+    unsigned lastGranted = 0;
+    /** The client this cycle's grant is reserved for (its retry was sent),
+     *  and the tick it was reserved in. */
+    std::optional<unsigned> reservedClient;
+    Tick reservedAt = 0;
+    /** Clients already warned about a released grant (bit per client). */
+    unsigned warnedRelease = 0;
+    /** Accepted by handleRequest, not yet issued by the tick. */
+    std::optional<FiredReq> fired;
 
-    /** The head's Mat packet after its Mat refused it (only the head can
-     *  be refused, so at most one). */
+    ArbState state = ArbState::Access;
+    /** Scala: req_reg while in Block, and its bank. */
+    FiredReq blocked;
+    unsigned blockedBankId = 0;
+
+    /** The Block request's Mat packet after its Mat refused it. */
     PacketPtr heldMatPkt = nullptr;
     unsigned heldMatIdx = 0;
     bool heldRetryReady = false;
@@ -221,6 +272,18 @@ class AccessBankArb : public ClockedObject
 
     EventFunctionWrapper tickEvent;
     std::optional<Tick> lastTick;
+    /** True while processTickEvent runs (clients may call back in). */
+    bool inTick = false;
+
+    struct ArbStats : public statistics::Group
+    {
+        ArbStats(AccessBankArb *arb);
+
+        statistics::Vector grants;
+        statistics::Vector refusals;
+        statistics::Scalar releasedReservations;
+        statistics::Scalar blocks;
+    } stats;
 };
 
 } // namespace gem5

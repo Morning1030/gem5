@@ -66,9 +66,12 @@ class ArbTestClient : public ClockedObject
     void sendNext();
     bool handleResp(PacketPtr pkt);
     void retry();
+    /** Resend the held packet (now, or resendDelay after the retry). */
+    void resend();
 
     ClientPort port;
     EventFunctionWrapper sendEvent;
+    EventFunctionWrapper resendEvent;
     RequestorID requestorId;
 
     const bool isP2S;
@@ -76,6 +79,7 @@ class ArbTestClient : public ClockedObject
     const bool exitWhenDone;
     const bool printReads;
     const Cycles startDelay;
+    const Cycles resendDelay;
 
     std::vector<Op> ops;
     size_t next = 0;

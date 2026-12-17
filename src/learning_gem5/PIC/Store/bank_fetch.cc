@@ -120,9 +120,11 @@ void
 BankFetch::MemSidePort::recvReqRetry()
 {
     if (picPortID == PICPortID::CB) {
-        if (!owner->atomicBankFetchEvent.scheduled()) {
-            owner->schedule(owner->atomicBankFetchEvent, owner->clockEdge(Cycles(1)));
-        }
+        // gem5 only: AccessBankArb's retry is this client's round-robin
+        // grant (Scala: RRArbiter in(bankFetch).ready). Resend the queue
+        // head right now, so it fires in this cycle as in the RTL.
+        owner->cbWaitingRetry = false;
+        owner->processAtomicBankFetchEvent();
     }
     else if (picPortID == PICPortID::DMA) {
         panic_if(blockedPacket == nullptr, "There's no blockedPacket to send");
@@ -241,28 +243,31 @@ BankFetch::processPageFetchEvent()
         schedule(pageFetchEvent, clockEdge(Cycles(1)));
     }
 }
+// Scala: BankBulkFetch, io.accessBank.valid := can_access_bank; the next
+// row is requested on io.accessBank.fire (L284-286). Present the read-queue
+// head to AccessBankArb. Refused = valid held: wait for the arbiter's
+// retry (cbWaitingRetry) instead of resending.
 void
 BankFetch::processAtomicBankFetchEvent()
 {
-    if (!bankFetchAtomicQueue.empty()) {
-        PacketPtr pkt = bankFetchAtomicQueue.front();
-        bool success = cacheBankPort.sendTimingReq(pkt);
-        if (success) {
-            uint64_t req = pkt->getAddr();
-            uint16_t mat, bank, array, row;
-            row = (req & 0b111111111);
-            array = (req >> 9) & 0b11;
-            bank = (req >> 11) & 0b11;
-            mat = (req >> 13) & 0b1111;
-            DPRINTF(BankFetch, "Read Request for %d/%d/%d/%d\n", mat, bank, array, row);   
-            bankFetchAtomicQueue.pop_front();
+    if (cbWaitingRetry || bankFetchAtomicQueue.empty())
+        return;
+
+    PacketPtr pkt = bankFetchAtomicQueue.front();
+    const uint64_t req = pkt->getAddr();
+    if (cacheBankPort.sendTimingReq(pkt)) {
+        const uint16_t row = (req & 0b111111111);
+        const uint16_t array = (req >> 9) & 0b11;
+        const uint16_t bank = (req >> 11) & 0b11;
+        const uint16_t mat = (req >> 13) & 0b1111;
+        DPRINTF(BankFetch, "Read Request for %d/%d/%d/%d\n", mat, bank, array, row);
+        bankFetchAtomicQueue.pop_front();
+        // Called from the retry callback, the next cycle's event may
+        // already be scheduled by processPageFetchEvent().
+        if (!atomicBankFetchEvent.scheduled())
             schedule(atomicBankFetchEvent, clockEdge(Cycles(1)));
-        }
-        else {
-            // bankfetch is stalled, need to wait for cache bank notify to retry
-            // do nothing and wait until notification
-            // DPRINTF(BankFetch, "Cache bank busy, stalling bankFetchEvent.\n");
-        }
+    } else {
+        cbWaitingRetry = true;
     }
 }
 void

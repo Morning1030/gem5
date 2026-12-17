@@ -17,12 +17,14 @@ ArbTestClient::ArbTestClient(const Params &p) :
     ClockedObject(p),
     port(p.name + ".port", this),
     sendEvent([this]{ sendNext(); }, name() + ".sendEvent"),
+    resendEvent([this]{ resend(); }, name() + ".resendEvent"),
     requestorId(p.system->getRequestorId(this)),
     isP2S(p.kind == "p2s"),
     isRaw(p.kind == "raw"),
     exitWhenDone(p.exit_when_done),
     printReads(p.print_reads),
-    startDelay(p.start_delay)
+    startDelay(p.start_delay),
+    resendDelay(p.resend_delay)
 {
     fatal_if(p.kind != "p2s" && p.kind != "autoload" && p.kind != "raw",
              "ArbTestClient: kind must be 'p2s', 'autoload' or 'raw', "
@@ -94,6 +96,18 @@ void
 ArbTestClient::retry()
 {
     panic_if(!held, "%s: unexpected request retry", name());
+    if (resendDelay == Cycles(0)) {
+        resend();
+    } else {
+        panic_if(resendEvent.scheduled(), "%s: second retry before the "
+                 "delayed resend", name());
+        schedule(resendEvent, clockEdge(resendDelay));
+    }
+}
+
+void
+ArbTestClient::resend()
+{
     PacketPtr pkt = held;
     if (port.sendTimingReq(pkt))
         held = nullptr;

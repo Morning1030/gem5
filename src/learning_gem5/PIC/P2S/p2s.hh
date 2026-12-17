@@ -87,6 +87,10 @@ namespace gem5
             // gem5 only: cache-bank writes accepted but not yet ACKed.
             // AccessBankArb ACKs a write once it is in its Mat.
             unsigned writesInFlight = 0;
+            // gem5 only: AccessBankArb refused the queue head (RTL valid
+            // high, ready low). Do not resend until its retry, which is
+            // this engine's round-robin grant.
+            bool cbWaitingRetry = false;
             bool exitOnDone;
             Cycles exitDelay;
 
@@ -172,6 +176,10 @@ namespace gem5
             // gem5 only: cache-bank writes accepted but not yet ACKed.
             // AccessBankArb ACKs a write once it is in its Mat.
             unsigned writesInFlight = 0;
+            // gem5 only: AccessBankArb refused the queue head (RTL valid
+            // high, ready low). Do not resend until its retry, which is
+            // this engine's round-robin grant.
+            bool cbWaitingRetry = false;
             bool exitOnDone;
             Cycles exitDelay;
 
@@ -284,6 +292,10 @@ namespace gem5
             // gem5 only: cache-bank writes accepted but not yet ACKed.
             // AccessBankArb ACKs a write once it is in its Mat.
             unsigned writesInFlight = 0;
+            // gem5 only: AccessBankArb refused the queue head (RTL valid
+            // high, ready low). Do not resend until its retry, which is
+            // this engine's round-robin grant.
+            bool cbWaitingRetry = false;
             bool exitOnDone;
             Cycles exitDelay;
 
