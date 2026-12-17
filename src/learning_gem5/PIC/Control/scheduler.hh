@@ -1,6 +1,7 @@
 #ifndef __LEARNING_GEM5_SCHEDULER_HH__
 #define __LEARNING_GEM5_SCHEDULER_HH__
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -85,6 +86,25 @@ struct QueryPayload
   bool is_finish;
 };
 
+struct QueryResponsePayload
+{
+    bool commandFinished;
+    bool schedulerBusy;
+    bool switchSucceeded;
+    uint8_t beginPicMatId;
+    uint8_t endPicMatId;
+};
+constexpr uint64_t
+packQueryResponse(QueryResponsePayload value)
+{
+    return static_cast<uint64_t>(value.commandFinished) |
+           (static_cast<uint64_t>(value.schedulerBusy) << 1) |
+           (static_cast<uint64_t>(value.switchSucceeded) << 2) |
+           (static_cast<uint64_t>(value.beginPicMatId & mask(6)) << 3) |
+           (static_cast<uint64_t>(value.endPicMatId & mask(6)) << 9);
+}
+
+
 struct TaskSenderState : public Packet::SenderState
 {
   uint8_t cmdID;
@@ -149,15 +169,9 @@ class Scheduler : public ClockedObject
 
     struct Task
     {
-        QryTabClient clientID;
-        uint8_t cmdID;
+        uint8_t cmdID = 0;
         pic::ModuleID moduleID;
-        PacketPtr pkt;
-        std::vector<uint8_t> deps;  // the cmdID that this task depends on
-        std::vector<uint64_t> read;
-        std::vector<uint64_t> write;
-        bool issued = false;
-        bool done = false;
+        PacketPtr pkt = nullptr;
     };
     
     CPUSidePort instPort;
@@ -172,12 +186,19 @@ class Scheduler : public ClockedObject
     MemSidePort switchControllerPort; // switch controller direct port
     MemSidePort cmdStateHelperPort;
     RequestorID requestorId;
-
+    uint8_t totalMatNum;
 
     std::deque<PacketPtr> instQueue;
-    std::deque<Task> window;
-    std::unordered_set<uint64_t> doneCmds;
-    Task *selectedTask;
+
+    std::deque<Task> loadQueue;
+    std::deque<Task> storeQueue;
+    std::deque<Task> p2sLQueue;
+    std::deque<Task> p2sRQueue;
+    std::deque<Task> exeQueue;
+    std::deque<Task> accQueue;
+
+    Task enqueTask;
+    bool enqCmd;
 
     // register file data to store the params
     uint64_t src;                   // SET_SRC
@@ -185,13 +206,25 @@ class Scheduler : public ClockedObject
     uint16_t row;                   // SET_SIZE
     uint16_t byte_per_row;          // SET_SIZE
     uint16_t offset;                // SET_SIZE
+    bool isCmdFinish;
+    bool switch_op_success;
+    uint8_t switch_op_matID_begin;
+    uint8_t switch_op_matID_end;
 
     PacketPtr paramPkt;
+    PacketPtr switchPkt;
+    PacketPtr queryPkt;
+    bool queryValid;
 
     size_t maxInstQueueSize = 1000; // temporarily set to 1000
+    size_t maxLoadQueueSize = 4;
+    size_t maxStoreQueueSize = 4;
+    size_t maxP2SLQueueSize = 6;
+    size_t maxP2SRQueueSize = 8;
+    size_t maxExeQueueSize = 12;
+    size_t maxAccQueueSize = 16;
 
-    TaskState currState;
-    bool loadBusy = false, storeBusy = false, p2sLBusy = false, p2sRBusy = false, p2sRTBusy = false, accBusy = false, switchBusy = false;
+    bool loadBusy = false, storeBusy = false, p2sLBusy = false, p2sRBusy = false, accBusy = false, switchBusy = false;
     std::vector<bool> calMatBusy;
     
     // bool idle() const { return currState == TaskState::IDLE; }
@@ -200,8 +233,7 @@ class Scheduler : public ClockedObject
 
     EventFunctionWrapper decodeEvent;
     EventFunctionWrapper prepareTaskEvent;
-    // EventFunctionWrapper enqueEvent;
-    // EventFunctionWrapper setCmdEvent;
+    EventFunctionWrapper setCmdEvent;
     
     EventFunctionWrapper triggerEvent;
     EventFunctionWrapper loadEvent;
@@ -215,8 +247,7 @@ class Scheduler : public ClockedObject
 
     void processDecodeEvent();
     void processPrepareTaskEvent();
-    // void processEnqueEvent();
-    // void processSetCmdEvent();
+    void processSetCmdEvent();
     void processTriggerEvent();
     void processLoadEvent();
     void processStoreEvent();
@@ -227,24 +258,34 @@ class Scheduler : public ClockedObject
     void processAccEvent();
     void processSwitchEvent();  
 
-    bool depsDone(Task t) {
-      for (uint8_t d : t.deps) {
-        for (Task& w : window) {
-          if (w.cmdID == d) {
-            if (!w.done) return false;
-            break;
-          }
+    bool targetQueueFull(pic::ModuleID moduleID) {
+      switch(moduleID) {
+        case pic::ModuleID::LOAD: return loadQueue.size() >= maxLoadQueueSize;
+        case pic::ModuleID::STORE: return storeQueue.size() >= maxStoreQueueSize;
+        case pic::ModuleID::P2S_L: return p2sLQueue.size() >= maxP2SLQueueSize;
+        case pic::ModuleID::P2S_R: 
+        case pic::ModuleID::P2S_R_T: {
+            return p2sRQueue.size() >= maxP2SRQueueSize;
         }
+        case pic::ModuleID::CAL: return exeQueue.size() >= maxExeQueueSize;
+        case pic::ModuleID::ACC: return accQueue.size() >= maxAccQueueSize;
+        case pic::ModuleID::SWITCH:
+        case pic::ModuleID::QUERY: {
+          return false;
+        }
+        default:
+          panic("cannot recognize module ID\n");
       }
-      return true;
     }
     bool unitBusy(Task t) {
       switch (t.moduleID) {
         case pic::ModuleID::LOAD: return loadBusy;
         case pic::ModuleID::STORE: return storeBusy;
         case pic::ModuleID::P2S_L: return p2sLBusy;
-        case pic::ModuleID::P2S_R: return p2sRBusy;
-        case pic::ModuleID::P2S_R_T: return p2sRTBusy;
+        case pic::ModuleID::P2S_R: 
+        case pic::ModuleID::P2S_R_T: {
+            return p2sRBusy;
+        }
         case pic::ModuleID::CAL: {
             TaskSenderState* tss = t.pkt->findNextSenderState<TaskSenderState>();
             if (tss->matID.has_value()) return calMatBusy[tss->matID.value()];
@@ -255,6 +296,24 @@ class Scheduler : public ClockedObject
         default:
           panic("cannot recognize module ID\n");
       }
+    }
+    bool totalFree() {
+      return loadQueue.empty() &&
+        storeQueue.empty() &&
+        p2sLQueue.empty() &&
+        p2sRQueue.empty() &&
+        exeQueue.empty() &&
+        accQueue.empty() &&
+        !loadBusy &&
+        !storeBusy &&
+        !p2sLBusy &&
+        !p2sRBusy &&
+        !accBusy &&
+        !switchBusy &&
+        std::none_of(
+          calMatBusy.begin(),
+          calMatBusy.end(),
+          [](bool busy) { return busy; });
     }
 
   public:

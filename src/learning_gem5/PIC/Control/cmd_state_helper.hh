@@ -23,8 +23,6 @@ namespace gem5
         ACC,    // 6
         P2S_L,
         P2S_R,
-        P2S_R_T,
-        SWITCH,
         total_client
     };
 

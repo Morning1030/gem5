@@ -12,6 +12,7 @@ class Scheduler(ClockedObject):
             Parent.any,
             "System used to allocate the scheduler requestor ID",
     )
+    total_mat_num = Param.Unsigned(64, "Total Mats in the LLC (RTL totalMatNum)")
 
     inst_port = ResponsePort("Scheduler port, receives MMIO requests")
     ld_port = RequestPort("Scheduler direct port to load Ctrl")

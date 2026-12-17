@@ -63,7 +63,7 @@ struct SwitchReqPayload
 // RTL: SwitchResult{op_success, avail_MatID_begin}
 struct SwitchRespPayload
 {
-    uint8_t opSuccess;
+    bool opSuccess;
     uint8_t availMatIdBegin;
 };
 

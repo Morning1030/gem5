@@ -499,8 +499,10 @@ SwitchController::respondSwitch()
     pkt->makeResponse();
     // RTL: switch_resp.bits = respReg{op_success, avail_MatID_begin}
     *pkt->getPtr<SwitchRespPayload>() =
-        SwitchRespPayload{static_cast<uint8_t>(opSuccess ? 1 : 0),
-                          static_cast<uint8_t>(respMatIdBegin)};
+        SwitchRespPayload{
+            opSuccess,
+            static_cast<uint8_t>(respMatIdBegin)
+        };
     instPort.sendResponse(pkt);
 }
 

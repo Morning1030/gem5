@@ -1,4 +1,5 @@
 #include "learning_gem5/PIC/Control/scheduler.hh"
+#include "learning_gem5/PIC/Switch/pic_payloads.hh"
 #include "mem/request.hh"
 #include <algorithm>
 #include <cassert>
@@ -21,12 +22,20 @@ Scheduler::Scheduler(const SchedulerParams &params) :
     switchControllerPort(params.name + ".sc_port", this, PICPortID::SC),
     cmdStateHelperPort(params.name + ".csh_port", this, PICPortID::CSH),
     requestorId(params.system->getRequestorId(this, "Scheduler")),
-    selectedTask(nullptr),
-    currState(TaskState::IDLE),
-    loadBusy(false), storeBusy(false), p2sLBusy(false), p2sRBusy(false), p2sRTBusy(false), accBusy(false), switchBusy(false),
-    calMatBusy(64, false),
+    totalMatNum(params.total_mat_num),
+    enqCmd(false),
+    isCmdFinish(false),
+    switch_op_success(false),
+    switch_op_matID_begin(0),
+    switch_op_matID_end(0),
+    paramPkt(nullptr),
+    switchPkt(nullptr),
+    queryValid(false),
+    loadBusy(false), storeBusy(false), p2sLBusy(false), p2sRBusy(false), accBusy(false), switchBusy(false),
+    calMatBusy(totalMatNum, false),
     decodeEvent([this]{this->processDecodeEvent();}, "decodeEvent"),
     prepareTaskEvent([this]{this->processPrepareTaskEvent();}, "prepareTaskEvent"),
+    setCmdEvent([this]{this->processSetCmdEvent();}, "setCmdEvent"),
     triggerEvent([this]{this->processTriggerEvent();}, "triggerEvent"),
     loadEvent([this]{this->processLoadEvent();}, "LoadEvent"),
     storeEvent([this]{this->processStoreEvent();}, "StoreEvent"),
@@ -139,11 +148,57 @@ void
 Scheduler::MemSidePort::recvReqRetry()
 {
     // TODO retry to send req to downstream modules
-    assert(blockedPacket != nullptr);
+    switch(this->picPortID) {
+        case PICPortID::LD: {
+            if (!owner->loadEvent.scheduled()) {
+                owner->schedule(owner->loadEvent, owner->clockEdge(Cycles(1)));
+            }
+            break;
+        }
+        case PICPortID::ST: {
+            if (!owner->storeEvent.scheduled()) {
+                owner->schedule(owner->storeEvent, owner->clockEdge(Cycles(1)));
+            }
+            break;
+        }
+        case PICPortID::P2SL: {
+            if (!owner->p2sLEvent.scheduled()) {
+                owner->schedule(owner->p2sLEvent, owner->clockEdge(Cycles(1)));
+            }
+            break;
+        }
+        case PICPortID::P2SR: {
+            if (!owner->p2sREvent.scheduled()) {
+                owner->schedule(owner->p2sREvent, owner->clockEdge(Cycles(1)));
+            }
+            break;
+        }
+        case PICPortID::P2SRT: {
+            if (!owner->p2sRTEvent.scheduled()) {
+                owner->schedule(owner->p2sRTEvent, owner->clockEdge(Cycles(1)));
+            }
+            break;
+        }
+        case PICPortID::CB: {
+            if (!owner->calEvent.scheduled()) {
+                owner->schedule(owner->calEvent, owner->clockEdge(Cycles(1)));
+            }
+            break;
+        }
+        case PICPortID::ACC: {
+            if (!owner->accEvent.scheduled()) {
+                owner->schedule(owner->accEvent, owner->clockEdge(Cycles(1)));
+            }
+            break;
+        }
+        default: {
+            assert(blockedPacket != nullptr);
 
-    PacketPtr pkt = blockedPacket;
-    blockedPacket = nullptr;
-    sendPacket(pkt);
+            PacketPtr pkt = blockedPacket;
+            blockedPacket = nullptr;
+            sendPacket(pkt);
+        }
+    }
 }
 
 bool
@@ -175,57 +230,51 @@ Scheduler::handleResponse(PICPortID picPortID, PacketPtr pkt)
 {
     // DPRINTF(Scheduler, "Got downstream response for addr %#llx\n",
     //         static_cast<unsigned long long>(pkt->getAddr()));
-
-    TaskSenderState* tss = pkt->findNextSenderState<TaskSenderState>();
-    doneCmds.insert(tss->cmdID);
-    DPRINTF(Scheduler, "cmdID %d done\n", tss->cmdID);
-    for (Task &t : window) {
-        if (t.cmdID == tss->cmdID) {
-            t.done = true;
-            break;
-        }
-    }
-    while (!window.empty() && window.front().done) {
-        doneCmds.erase(window.front().cmdID);
-        window.pop_front();
-    }
+    QryTabClient qryTabClient;
     
     switch (picPortID) {
-        case PICPortID::CC:
-            panic_if(!pkt->isResponse(),"Scheduler expected CC completion response");
-            DPRINTF(Scheduler, "CC COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
-            break;
-        case PICPortID::LD:
+        case PICPortID::LD: {
             loadBusy = false;
             // Load_ctl answers when the whole LOAD is in the banks (RTL busy_load falling).
             // isEnqCmd = true;
             panic_if(!pkt->isResponse(),"Scheduler expected LD completion response");
             DPRINTF(Scheduler, "LD COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            qryTabClient = QryTabClient::LOAD;
             break;
-        case PICPortID::ST:
+        }
+        case PICPortID::ST: {
             storeBusy = false;
             panic_if(!pkt->isResponse(),"Scheduler expected LD completion response");
             DPRINTF(Scheduler, "ST COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            qryTabClient = QryTabClient::STORE;
             break;
-        case PICPortID::P2SL:
+        }
+        case PICPortID::P2SL: {
             p2sLBusy = false;
             // isEnqCmd = true;
             panic_if(!pkt->isResponse(),"Scheduler expected P2SL completion response");
             DPRINTF(Scheduler, "P2SL COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            qryTabClient = QryTabClient::P2S_L;
             break;
-        case PICPortID::P2SR:
+        }
+        case PICPortID::P2SR: {
             p2sRBusy = false;
             // isEnqCmd = true;
             panic_if(!pkt->isResponse(),"Scheduler expected P2SR completion response");
             DPRINTF(Scheduler, "P2SR COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            qryTabClient = QryTabClient::P2S_R;
             break;
-        case PICPortID::P2SRT:
-            p2sRTBusy = false;
+        }
+        case PICPortID::P2SRT: {
+            p2sRBusy = false;
             // isEnqCmd = true;
             panic_if(!pkt->isResponse(),"Scheduler expected P2SRT completion response");
             DPRINTF(Scheduler, "P2SRT COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            qryTabClient = QryTabClient::P2S_R;
             break;
-        case PICPortID::CB:
+        }
+        case PICPortID::CB: {
+            TaskSenderState* tss = pkt->findNextSenderState<TaskSenderState>();
             if (tss->matID.has_value()) calMatBusy[tss->matID.value()] = false;
             // MatSetUpRouter answers once the target Mat has its set-up.
             // RTL CMD_resolver_new fire_EXE (L571) goes back to idle the
@@ -233,36 +282,79 @@ Scheduler::handleResponse(PICPortID picPortID, PacketPtr pkt)
             // isEnqCmd = true;
             panic_if(!pkt->isResponse(),"Scheduler expected CB completion response");
             DPRINTF(Scheduler, "CAL COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            qryTabClient = QryTabClient::EXE;
             break;
-        case PICPortID::ACC:
+        }
+        case PICPortID::ACC: {
             // isEnqCmd = true;
             accBusy = false;
             panic_if(!pkt->isResponse(),"Scheduler expected AC completion response");
             DPRINTF(Scheduler, "ACC COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            qryTabClient = QryTabClient::ACC;
             break;
-        case PICPortID::SC:
+        }
+        case PICPortID::SC: {
             switchBusy = false;
             // TODO: fill the resp from switchController to the registers
+            const SwitchRespPayload* resp = pkt->getConstPtr<SwitchRespPayload>();
+            switch_op_success = resp->opSuccess;
+            switch_op_matID_begin = resp->availMatIdBegin;
+            switch_op_matID_end = totalMatNum - 1;  // totalMatNum = 64, biggest index = 63
             panic_if(!pkt->isResponse(),"Scheduler expected SC completion response");
             DPRINTF(Scheduler, "SC COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
             break;
-        case PICPortID::CSH:
+        }
+        case PICPortID::CSH: {
             // isQueryCmd = true;
-            // TODO: depends on what kind of query it is
+            // packup for normal query
             panic_if(!pkt->isResponse(),"Scheduler expected CSH completion response");
-            DPRINTF(Scheduler, "CSH COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            const QueryPayload* resp = pkt->getConstPtr<QueryPayload>();
+            if (resp->clientID == QryTabClient::READER) {
+                isCmdFinish = resp->is_finish;
+                queryValid = true;
+                QueryResponsePayload queryResponsePayload {
+                    isCmdFinish,
+                    !totalFree(),
+                    switch_op_success,
+                    switch_op_matID_begin,
+                    switch_op_matID_end
+                };
+                queryPkt->makeResponse();
+                queryPkt->setLE<uint64_t>(packQueryResponse(queryResponsePayload));
+                instPort.sendPacket(queryPkt);
+                queryPkt = nullptr;
+                DPRINTF(Scheduler, "CSH COMPLETION RESPONSE port=%u\n",static_cast<unsigned>(picPortID));
+            }
+            
             break;
-        default:
+        }
+        default: {
             DPRINTF(Scheduler, "receive response but not from any known port.\n");
+        }
+    }
+    if ((picPortID != PICPortID::SC) && (picPortID != PICPortID::CSH)) {
+        TaskSenderState* tss = pkt->findNextSenderState<TaskSenderState>();
+        DPRINTF(Scheduler, "cmdID %d done, set cmd state finish\n", tss->cmdID);
+        RequestPtr request = std::make_shared<Request>(
+            0,    // TBD
+            sizeof(QueryPayload),
+            0,    // TBD
+            requestorId
+        );
+        PacketPtr pkt = new Packet(request, MemCmd::WriteReq);
+        pkt->allocate();
+
+        QueryPayload queryPayload{qryTabClient, tss->cmdID, true};    // to init the cmd_state
+        pkt->setData(reinterpret_cast<uint8_t*>(&queryPayload));
+        cmdStateHelperPort.sendPacket(pkt);
     }
 
     delete pkt;
-    currState = TaskState::IDLE;
     // Decoding and dispatch stop while a task runs; pick them back up.
     if (!instQueue.empty() && !decodeEvent.scheduled() &&
         !prepareTaskEvent.scheduled())
         schedule(decodeEvent, clockEdge(Cycles(1)));
-    if (!window.empty() && !triggerEvent.scheduled())
+    if (!triggerEvent.scheduled())
         schedule(triggerEvent, clockEdge(Cycles(1)));
 
     return true;
@@ -272,7 +364,6 @@ void
 Scheduler::processDecodeEvent()
 {
     // check at the entrance
-    // if (currState != TaskState::IDLE) return;    // || instQueue.empty() ??
     if (instQueue.empty()) return;
 
     PacketPtr pkt = instQueue.front();
@@ -356,9 +447,8 @@ Scheduler::processDecodeEvent()
 void
 Scheduler::processPrepareTaskEvent()
 {
-    Task t;
-    uint64_t dataPayload = paramPkt->getLE<uint64_t>();
-    delete paramPkt;                                               // maybe like this?
+    uint64_t dataPayload = paramPkt->getLE<uint64_t>();                                               // maybe like this?
+    enqCmd = false;
 
     // This task takes src/dst/size below, in this event; the next
     // command's SETs can be decoded from the next cycle on.
@@ -370,8 +460,16 @@ Scheduler::processPrepareTaskEvent()
     uint8_t cmdID = static_cast<uint8_t>(dataPayload & 0xFF);                            // cmdID is bit 0 ~ bit 7
     // DPRINTF(Scheduler, "raw datapayload: %#llx\n", dataPayload);
 
+    if ((switchBusy && moduleID != pic::ModuleID::QUERY) || (moduleID == pic::ModuleID::SWITCH && !totalFree()) || targetQueueFull(moduleID)) {
+        paramPkt->makeResponse();
+        paramPkt->setLE<uint64_t>(pic::RetryResponse);
+        instPort.sendPacket(paramPkt);
+        paramPkt = nullptr;
+        return;
+    }
     switch(moduleID) {
         case pic::ModuleID::LOAD: {
+            enqCmd = true;
             RequestPtr request = std::make_shared<Request>(
                 0,    // the target MMIO address of dpm
                 sizeof(LSPayload),
@@ -386,29 +484,17 @@ Scheduler::processPrepareTaskEvent()
             pkt->setData(reinterpret_cast<uint8_t*>(&loadPayload));
             pkt->pushSenderState(new TaskSenderState(cmdID));
 
-            t.moduleID = pic::ModuleID::LOAD;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
-            // CmdStateHelper.scala: LD_P = 5. Must be set: CmdStateHelper
-            // indexes its per-client queues with it.
-            t.clientID = QryTabClient::LOAD;
-            t.read.push_back(src);
-            DPRINTF(Scheduler, "LOAD push %llx to read\n", src);
-            t.write.push_back(dst);
-            DPRINTF(Scheduler, "LOAD push %llx to write\n", dst);
-            // find tha acc with cache bank address in the window
-            for (Task &d : window) {
-                if (d.moduleID == pic::ModuleID::STORE && !d.done ) { // if STORE and LOAD targets the same cache bank address
-                    for (auto &w : d.read) {
-                        if (w == dst) t.deps.push_back(d.cmdID);    // TBD the overlap of address or just equal
-                    }
-                }
-            }
+            enqueTask.moduleID = pic::ModuleID::LOAD;
+            enqueTask.pkt = pkt;
+            enqueTask.cmdID = cmdID;
 
+            loadQueue.push_back(enqueTask);
             DPRINTF(Scheduler, "SET_PARAM LOAD\n");
+            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
             break;
         }
         case pic::ModuleID::STORE: {
+            enqCmd = true;
             RequestPtr request = std::make_shared<Request>(
                 0,    // the target MMIO address of dpm
                 sizeof(LSPayload),
@@ -423,29 +509,18 @@ Scheduler::processPrepareTaskEvent()
             pkt->setData(reinterpret_cast<uint8_t*>(&storePayload));
             pkt->pushSenderState(new TaskSenderState(cmdID));
 
-            t.moduleID = pic::ModuleID::STORE;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
+            enqueTask.moduleID = pic::ModuleID::STORE;
+            enqueTask.pkt = pkt;
+            enqueTask.cmdID = cmdID;
             // CmdStateHelper.scala: ST_P = 7.
-            t.clientID = QryTabClient::STORE;
-            t.write.push_back(dst);
-            t.read.push_back(src);
-            // find tha acc with cache bank address in the window
-            for (Task &d : window) {
-                if (d.moduleID == pic::ModuleID::ACC && !d.done ) { // TBD whether it's only acc
-                    for (auto &w : d.write) {
-                        if (w == src) {
-                            t.deps.push_back(d.cmdID);    // TBD the overlap of address or just equal
-                            DPRINTF(Scheduler, "STORE %d depends on ACC %d\n", t.cmdID, d.cmdID);
-                        }
-                    }
-                }
-            }
             
+            storeQueue.push_back(enqueTask);
             DPRINTF(Scheduler, "SET_PARAM STORE\n");
+            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
             break;
         }
         case pic::ModuleID::P2S_L: {
+            enqCmd = true;
             // decode the params from SET_PARAM
 
             uint8_t precision = static_cast<uint8_t>((dataPayload >> 8)& 0x7);    // precision is 3 bit
@@ -466,15 +541,17 @@ Scheduler::processPrepareTaskEvent()
             pkt->setData(reinterpret_cast<uint8_t*>(&p2s_L_Payload));
             pkt->pushSenderState(new TaskSenderState(cmdID));
 
-            t.moduleID = pic::ModuleID::P2S_L;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
-            t.clientID = QryTabClient::P2S_L;
+            enqueTask.moduleID = pic::ModuleID::P2S_L;
+            enqueTask.pkt = pkt;
+            enqueTask.cmdID = cmdID;
 
-            DPRINTF(Scheduler, "SET_PARAM P2S\n");
+            p2sLQueue.push_back(enqueTask);
+            DPRINTF(Scheduler, "SET_PARAM P2S_L\n");
+            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
             break;
         }
         case pic::ModuleID::P2S_R: {
+            enqCmd = true;
             uint8_t bufNum = static_cast<uint8_t>((dataPayload >> 8) & 0x3);
             uint8_t precision = static_cast<uint8_t>((dataPayload >> 10) &0x7);
 
@@ -496,15 +573,17 @@ Scheduler::processPrepareTaskEvent()
             pkt->setData(reinterpret_cast<uint8_t*>(&p2s_R_Payload));
             pkt->pushSenderState(new TaskSenderState(cmdID));
 
-            t.moduleID = pic::ModuleID::P2S_R;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
-            t.clientID = QryTabClient::P2S_R;
+            enqueTask.moduleID = pic::ModuleID::P2S_R;
+            enqueTask.pkt = pkt;
+            enqueTask.cmdID = cmdID;
 
-            DPRINTF(Scheduler, "SET_PARAM P2S\n");
+            p2sRQueue.push_back(enqueTask);
+            DPRINTF(Scheduler, "SET_PARAM P2S_R\n");
+            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
             break;
         }
         case pic::ModuleID::P2S_R_T: {
+            enqCmd = true;
             uint8_t bufNum = static_cast<uint8_t>((dataPayload >> 8) & 0x3);
             uint8_t precision = static_cast<uint8_t>((dataPayload >> 10) &0x7);
 
@@ -525,15 +604,17 @@ Scheduler::processPrepareTaskEvent()
             pkt->setData(reinterpret_cast<uint8_t*>(&p2s_R_T_Payload));
             pkt->pushSenderState(new TaskSenderState(cmdID));
 
-            t.moduleID = pic::ModuleID::P2S_R_T;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
-            t.clientID = QryTabClient::P2S_R_T;
+            enqueTask.moduleID = pic::ModuleID::P2S_R_T;
+            enqueTask.pkt = pkt;
+            enqueTask.cmdID = cmdID;
 
+            p2sRQueue.push_back(enqueTask);
             DPRINTF(Scheduler, "SET_PARAM P2S\n");
+            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
             break;
         }
         case pic::ModuleID::CAL: {
+            enqCmd = true;
             // Scala: CMD_resolver_new.enq_EXE (L1014) -- EXE's "others",
             // first field in the lowest bits (ISA.c EXE()). gem5's
             // SET_PARAM puts "others" at bit 8 (packParam). needL is not
@@ -564,48 +645,17 @@ Scheduler::processPrepareTaskEvent()
             pkt->setData(reinterpret_cast<uint8_t*>(&calPayload));
             pkt->pushSenderState(new TaskSenderState(cmdID, dst));
 
-            t.moduleID = pic::ModuleID::CAL;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
-            t.clientID = QryTabClient::EXE;
-            t.read.push_back(src);
-            DPRINTF(Scheduler, "CAL push %llx to read\n", src);
-            // translate matID into cacheBank Address
-            uint64_t dst_addr = ((dst & 0x3F)  << 11);
-            t.write.push_back(dst_addr);
-            DPRINTF(Scheduler, "CAL push %llx to write\n", dst_addr);
+            enqueTask.moduleID = pic::ModuleID::CAL;
+            enqueTask.pkt = pkt;
+            enqueTask.cmdID = cmdID;
 
-            for (Task &d : window) {
-                if (d.moduleID == pic::ModuleID::LOAD && !d.done ) { // if STORE and LOAD targets the same cache bank address
-                    for (auto &w : d.write) {
-                        if (w == src) {
-                            t.deps.push_back(d.cmdID);    // TBD the overlap of address or just equal
-                            DPRINTF(Scheduler, "CAL %u depends on LOAD %u\n", t.cmdID, d.cmdID);
-                        }
-                        if (w == dst_addr) {
-                            t.deps.push_back(d.cmdID);    // depends on loading L Tile and R Tile
-                            DPRINTF(Scheduler, "CAL %u depends on LOAD %u\n", t.cmdID, d.cmdID);
-                        }
-                    }
-                }
-                if (d.moduleID == pic::ModuleID::P2S_R && !d.done ) { // if STORE and LOAD targets the same cache bank address
-                    for (auto &w : d.write) {
-                        if (w == src) {
-                            t.deps.push_back(d.cmdID);    // TBD the overlap of address or just equal
-                            DPRINTF(Scheduler, "CAL %u depends on P2S %u\n", t.cmdID, d.cmdID);
-                        }
-                        if (w == dst_addr) {
-                            t.deps.push_back(d.cmdID);    // depends on loading L Tile and R Tile
-                            DPRINTF(Scheduler, "CAL %u depends on P2S %u\n", t.cmdID, d.cmdID);
-                        }
-                    }
-                }
-            }
-
+            exeQueue.push_back(enqueTask);
             DPRINTF(Scheduler, "SET_PARAM CAL\n");
+            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
             break;
         }
         case pic::ModuleID::ACC: {
+            enqCmd = true;
             uint8_t bitWidth = static_cast<uint8_t>((dataPayload >> 8) &0x7);  // 3 bit
             uint32_t accRowNum = static_cast<uint32_t>((dataPayload >> 11) &0x7FF);      // 11 bit
             uint8_t srcNum = static_cast<uint8_t>((dataPayload >> 22) &0x7);          // 3 bit
@@ -623,38 +673,17 @@ Scheduler::processPrepareTaskEvent()
             pkt->setData(reinterpret_cast<uint8_t*>(&accPayload));
             pkt->pushSenderState(new TaskSenderState(cmdID));
 
-            t.moduleID = pic::ModuleID::ACC;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
-            t.clientID = QryTabClient::ACC;
-
-            t.read.push_back(src);
-            DPRINTF(Scheduler, "ACC push %llx to read\n", src);
-            DPRINTF(Scheduler, "ACC depends on %llx and %llx\n", src, src + 8192);
-            // t.read.push_back(src + 2048)
-            t.write.push_back(dst);
-            DPRINTF(Scheduler, "ACC push %llx to write\n", dst);
-
-            for (Task &d : window) {
-                if (d.moduleID == pic::ModuleID::CAL && !d.done ) { // if STORE and LOAD targets the same cache bank address
-                    for (auto &w : d.write) {
-                        if ((w == src) || (w == (src + 8192))) {    // add this with the next wayID subarray
-                            // DPRINTF(Scheduler, "acc needs %llx", w);
-                            t.deps.push_back(d.cmdID);    // TBD the overlap of address or just equal
-                            DPRINTF(Scheduler, "ACC %u depends on CAL %u\n", t.cmdID, d.cmdID);
-                        }
-                    }
-                }
-            }
+            enqueTask.moduleID = pic::ModuleID::ACC;
+            enqueTask.pkt = pkt;
+            enqueTask.cmdID = cmdID;
 
             // find the dependent cal address
+            accQueue.push_back(enqueTask);
             DPRINTF(Scheduler, "SET_PARAM ACC\n");
+            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
             break;
         }
         case pic::ModuleID::SWITCH: {
-            // decode datapayload and set wayID and switch type
-            // isImmCmd = true;
-            // wayID = static_cast<uint32_t>(dataPayload & 0xFFFFFFFF);
             bool op = static_cast<uint8_t>((dataPayload >> 8) & 0x1);   // switch type, 0 = FREE, 1 = ALLOC
             uint8_t nLevels = static_cast<uint8_t>((dataPayload >> 9) & 0xF);
 
@@ -670,12 +699,13 @@ Scheduler::processPrepareTaskEvent()
 
             SwitchPayload switchPayload{op, nLevels};
             pkt->setData(reinterpret_cast<uint8_t*>(&switchPayload));
-            pkt->pushSenderState(new TaskSenderState(cmdID));
+            switchPkt = pkt;
+            // don't need them anymore
+            delete paramPkt;
+            paramPkt = nullptr;
 
-            t.moduleID = pic::ModuleID::SWITCH;
-            t.pkt = pkt;
-            t.cmdID = cmdID;
-            t.clientID = QryTabClient::SWITCH;
+            switchBusy = true;
+            schedule(switchEvent, clockEdge(Cycles(2)));
             DPRINTF(Scheduler, "SET_PARAM SWITCH, op = %d, nLevels = %d\n", op, nLevels);
             break;
         }
@@ -683,9 +713,21 @@ Scheduler::processPrepareTaskEvent()
             bool immQuery = static_cast<bool>((dataPayload >> 8) &0x1);
             if (immQuery) {
                 // TODO go gather the response result from the switch
-                // and combine together with query result
+                QueryResponsePayload queryResponsePayload {
+                    isCmdFinish,
+                    !totalFree(),
+                    switch_op_success,
+                    switch_op_matID_begin,
+                    switch_op_matID_end
+                };
+                paramPkt->makeResponse();
+                paramPkt->setLE<uint64_t>(packQueryResponse(queryResponsePayload));
+                instPort.sendPacket(paramPkt);
+                paramPkt = nullptr;
+
             }
-            else {
+            else if (!queryValid) {
+                queryPkt = paramPkt;
                 // request whether cmdID is done by sending the packet immediately
                 RequestPtr request = std::make_shared<Request>(
                     0,    // TODO
@@ -699,149 +741,155 @@ Scheduler::processPrepareTaskEvent()
                 // check if_finish, actually don't care
                 QueryPayload queryPayload{QryTabClient::READER, cmdID, false};
                 pkt->setData(reinterpret_cast<uint8_t*>(&queryPayload));
-                pkt->pushSenderState(new TaskSenderState(cmdID));
                 cmdStateHelperPort.sendPacket(pkt);
                 return;         // maybe like this? TBD
+            }
+            // queryValid = true, value reliable
+            else {
+                QueryResponsePayload queryResponsePayload {
+                    isCmdFinish,
+                    !totalFree(),
+                    switch_op_success,
+                    switch_op_matID_begin,
+                    switch_op_matID_end
+                };
+                paramPkt->makeResponse();
+                paramPkt->setLE<uint64_t>(packQueryResponse(queryResponsePayload));
+                instPort.sendPacket(paramPkt);
+                queryValid = false;
+                paramPkt = nullptr;
             }
             break;
         }
     }
     // for most case, proceed to enqueue state
     // TODO find a way to checkt whether t is valid
-    // if (t.pkt != nullptr && !enqueEvent.scheduled()) {
-    //     schedule(enqueEvent, clockEdge(Cycles(1)));
-    // }
     // if (isImmCmd && !triggerEvent.scheduled()) {
     //     schedule(triggerEvent, clockEdge(Cycles(1)));
     // }
-    if (t.pkt != nullptr) {
-            // for (auto d : t.deps) DPRINTF(Scheduler, "cmdID:%d deps:%d\n", t.cmdID, d);
-            window.push_back(t);
-            DPRINTF(Scheduler, "Enqueue the Task to queue\n");
-            if (!triggerEvent.scheduled())
-            schedule(triggerEvent, clockEdge(Cycles(1)));
+    if (enqCmd) {
+        delete paramPkt;
+        if (!setCmdEvent.scheduled()) {
+            schedule(setCmdEvent, clockEdge(Cycles(1)));
+        }
     }
 }
-// void
-// Scheduler::processEnqueEvent() {
-//     window.push_back(t);
-//     DPRINTF(Scheduler, "Enqueue the Task to queue\n");
-//     schedule(setCmdEvent, clockEdge(Cycles(1)));
-// }
-// void
-// Scheduler::processSetCmdEvent(){
-//     // request whether cmdID is done by sending the packet immediately
-//     RequestPtr request = std::make_shared<Request>(
-//         0,    // TODO
-//         sizeof(QueryPayload),
-//         0,                  // TODO
-//         requestorId
-//     );
+void
+Scheduler::processSetCmdEvent(){
+    // request whether cmdID is done by sending the packet immediately
+    RequestPtr request = std::make_shared<Request>(
+        0,    // TODO
+        sizeof(QueryPayload),
+        0,                  // TODO
+        requestorId
+    );
 
-//     PacketPtr pkt = new Packet(request, MemCmd::WriteReq);
-//     pkt->allocate();
+    PacketPtr pkt = new Packet(request, MemCmd::WriteReq);
+    pkt->allocate();
 
-//     QueryPayload queryPayload{t.clientID, t.cmdID, false};    // to init the cmd_state
-//     pkt->setData(reinterpret_cast<uint8_t*>(&queryPayload));
-//     cmdStateHelperPort.sendPacket(pkt);
+    QueryPayload queryPayload{QryTabClient::MAIN_SETTER, enqueTask.cmdID, false};    // to init the cmd_state
+    pkt->setData(reinterpret_cast<uint8_t*>(&queryPayload));
+    cmdStateHelperPort.sendPacket(pkt);
 
-//     DPRINTF(Scheduler, "Send cmd state request\n");
+    DPRINTF(Scheduler, "Send cmd state request\n");
 
-//     if (currState == TaskState::IDLE && !triggerEvent.scheduled()) {
-//         schedule(triggerEvent, clockEdge(Cycles(1)));
-//     }
-// }
+    if (!triggerEvent.scheduled()) {
+        schedule(triggerEvent, clockEdge(Cycles(1)));
+    }
+}
 
 // dequeue from the queue and execute
 void
 Scheduler::processTriggerEvent()
 {
-    if (selectedTask) return;
-    if (!window.empty()) {
+    if (!loadQueue.empty()) {
+
+        Task &t = loadQueue.front();
         // traverse through window to choose task t
-        for (Task &t : window) {
-            if (t.issued) {
-                DPRINTF(Scheduler, "%d issued!\n", t.cmdID);
-                continue;
-            }
-            if (!depsDone(t)) {
-                DPRINTF(Scheduler, "%d depends!\n", t.cmdID);
-                continue;
-            }
-            if (unitBusy(t)) {
-                DPRINTF(Scheduler, "%d unitBusy!\n", t.cmdID);
-                continue;
-            }
-            t.issued = true;
-            selectedTask = &t;
+        if (unitBusy(t)) {
+            DPRINTF(Scheduler, "%d unitBusy!\n", t.cmdID);
+        }
+        else {
             DPRINTF(Scheduler, "choose %d\n", t.cmdID);
-            switch(t.moduleID) {
-                case pic::ModuleID::LOAD: {
-                    loadBusy = true;
-                    currState = TaskState::LOADING;
-                    schedule(loadEvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                case pic::ModuleID::STORE: {
-                    storeBusy = true;
-                    currState = TaskState::STORING;
-                    schedule(storeEvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                case pic::ModuleID::P2S_L: {
-                    p2sLBusy = true;
-                    currState = TaskState::P2SING;
-                    schedule(p2sLEvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                case pic::ModuleID::P2S_R: {
-                    p2sRBusy = true;
-                    currState = TaskState::P2SING;
-                    schedule(p2sREvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                case pic::ModuleID::P2S_R_T: {
-                    p2sRTBusy = true;
-                    currState = TaskState::P2SING;
-                    schedule(p2sRTEvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                case pic::ModuleID::CAL: {
-                    TaskSenderState* tss = selectedTask->pkt->findNextSenderState<TaskSenderState>();
-                    if (tss->matID.has_value()) calMatBusy[tss->matID.value()] = true;
-                    currState = TaskState::CALING;
-                    schedule(calEvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                case pic::ModuleID::ACC: {
-                    accBusy = true;
-                    currState = TaskState::ACCING;
-                    schedule(accEvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                case pic::ModuleID::SWITCH: {
-                    switchBusy = true;
-                    currState = TaskState::SWITCHING;
-                    schedule(switchEvent, clockEdge(Cycles(1)));
-                    break;
-                }
-                default: {
-                    panic("The chosen task module is not identified");
-                }
+            loadBusy = true;
+            schedule(loadEvent, clockEdge(Cycles(1)));
+        }
+    }
+    if (!storeQueue.empty()) {
+
+        Task &t = storeQueue.front();
+        // traverse through window to choose task t
+        if (unitBusy(t)) {
+            DPRINTF(Scheduler, "%d unitBusy!\n", t.cmdID);
+        }
+        else {
+            DPRINTF(Scheduler, "choose %d\n", t.cmdID);
+            storeBusy = true;
+            schedule(storeEvent, clockEdge(Cycles(1)));
+        }
+    }
+    if  (!p2sLQueue.empty()) {
+        Task &t = p2sLQueue.front();
+        if (unitBusy(t)) {
+            DPRINTF(Scheduler, "%d unitBusy!\n", t.cmdID);
+        }
+        else {
+            DPRINTF(Scheduler, "choose %d\n", t.cmdID);
+            p2sLBusy = true;
+            schedule(p2sLEvent, clockEdge(Cycles(1)));
+        }
+    }
+    if (!p2sRQueue.empty()) {
+        Task &t = p2sRQueue.front();
+        if (unitBusy(t)) {
+            DPRINTF(Scheduler, "%d unitBusy!\n", t.cmdID);
+        }
+        else {
+            DPRINTF(Scheduler, "choose %d\n", t.cmdID);
+            if (t.moduleID == pic::ModuleID::P2S_R) {
+                p2sRBusy = true;
+                schedule(p2sREvent, clockEdge(Cycles(1)));
             }
-            break;
+            else if (t.moduleID == pic::ModuleID::P2S_R_T) {
+                p2sRBusy = true;
+                schedule(p2sRTEvent, clockEdge(Cycles(1)));
+            }
+            else {
+                panic("cannot identify P2SR moduleID\n");
+            }
+        }
+    }
+                
+    if (!exeQueue.empty()) {
+        Task &t = exeQueue.front();
+        if (unitBusy(t)) {
+            DPRINTF(Scheduler, "%d unitBusy!\n", t.cmdID);
+        }
+        else {
+            DPRINTF(Scheduler, "choose %d\n", t.cmdID);
+            schedule(calEvent, clockEdge(Cycles(1)));
+            TaskSenderState* tss = t.pkt->findNextSenderState<TaskSenderState>();
+            if (tss->matID.has_value()) calMatBusy[tss->matID.value()] = true;
+        }
+    }
+    if (!accQueue.empty()) {
+        Task &t = accQueue.front();
+        if (unitBusy(t)) {
+            DPRINTF(Scheduler, "%d unitBusy!\n", t.cmdID);
+        }
+        else {
+            DPRINTF(Scheduler, "choose %d\n", t.cmdID);
+            accBusy = true;
+            schedule(accEvent, clockEdge(Cycles(1)));
         }
     }
 }
 void
 Scheduler::processLoadEvent() {
-    panic_if(!selectedTask, "LOAD without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
-
-    bool success = loadPort.sendTimingReq(t->pkt);
+    bool success = loadPort.sendTimingReq(loadQueue.front().pkt);
     if (success) {
-        DPRINTF(Scheduler, "Send load request %d to load ctrl\n", t->cmdID);
+        DPRINTF(Scheduler, "Send load request %d to load ctrl\n", loadQueue.front().cmdID);
+        loadQueue.pop_front();
         if (!triggerEvent.scheduled()) {
             schedule(triggerEvent, clockEdge(Cycles(1)));
         }
@@ -853,14 +901,11 @@ Scheduler::processLoadEvent() {
 }
 void
 Scheduler::processStoreEvent() {
-    panic_if(!selectedTask, "STORE without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
-
     // send the window packet to DPM
-    bool success = storePort.sendTimingReq(t->pkt);
+    bool success = storePort.sendTimingReq(storeQueue.front().pkt);
     if (success) {
-        DPRINTF(Scheduler, "Send store request %d to store ctrl\n", t->cmdID);
+        DPRINTF(Scheduler, "Send store request %d to store ctrl\n", storeQueue.front().cmdID);
+        storeQueue.pop_front();
         if (!triggerEvent.scheduled()) {
             schedule(triggerEvent, clockEdge(Cycles(1)));
         }
@@ -872,13 +917,10 @@ Scheduler::processStoreEvent() {
 }
 void
 Scheduler::processP2SLEvent() {
-    panic_if(!selectedTask, "P2SL without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
-
-    bool success = p2sLPort.sendTimingReq(t->pkt);
+    bool success = p2sLPort.sendTimingReq(p2sLQueue.front().pkt);
     if (success) {
-        DPRINTF(Scheduler, "Send p2sL request %d to p2sL\n", t->cmdID);
+        DPRINTF(Scheduler, "Send p2sL request %d to p2sL\n", p2sLQueue.front().cmdID);
+        p2sLQueue.pop_front();
         if (!triggerEvent.scheduled()) {
             schedule(triggerEvent, clockEdge(Cycles(1)));
         }
@@ -890,13 +932,10 @@ Scheduler::processP2SLEvent() {
 }
 void
 Scheduler::processP2SREvent() {
-    panic_if(!selectedTask, "P2SR without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
-
-    bool success = p2sRPort.sendTimingReq(t->pkt);
+    bool success = p2sRPort.sendTimingReq(p2sRQueue.front().pkt);
     if (success) {
-        DPRINTF(Scheduler, "Send p2sR request %d to p2sR\n", t->cmdID);
+        DPRINTF(Scheduler, "Send p2sR request %d to p2sR\n", p2sRQueue.front().cmdID);
+        p2sRQueue.pop_front();
         if (!triggerEvent.scheduled()) {
             schedule(triggerEvent, clockEdge(Cycles(1)));
         }
@@ -908,13 +947,11 @@ Scheduler::processP2SREvent() {
 }
 void
 Scheduler::processP2SRTEvent() {
-    panic_if(!selectedTask, "P2SRT without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
     
-    bool success = p2sRTPort.sendTimingReq(t->pkt);
+    bool success = p2sRTPort.sendTimingReq(p2sRQueue.front().pkt);
     if (success) {
-        DPRINTF(Scheduler, "Send p2sRT %d request to p2sRT\n", t->cmdID);
+        DPRINTF(Scheduler, "Send p2sRT %d request to p2sRT\n", p2sRQueue.front().cmdID);
+        p2sRQueue.pop_front();
         if (!triggerEvent.scheduled()) {
             schedule(triggerEvent, clockEdge(Cycles(1)));
         }
@@ -926,13 +963,11 @@ Scheduler::processP2SRTEvent() {
 }
 void
 Scheduler::processCalEvent() {
-    panic_if(!selectedTask, "CAL without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
     // send the window packet to DPM
-    bool success = cacheBankPort.sendTimingReq(t->pkt);
+    bool success = cacheBankPort.sendTimingReq(exeQueue.front().pkt);
     if (success) {
-        DPRINTF(Scheduler, "Send cal request %d to cache bank\n", t->cmdID);
+        DPRINTF(Scheduler, "Send cal request %d to cache bank\n", exeQueue.front().cmdID);
+        exeQueue.pop_front();
         if (!triggerEvent.scheduled()) {
             schedule(triggerEvent, clockEdge(Cycles(1)));
         }
@@ -944,12 +979,10 @@ Scheduler::processCalEvent() {
 }
 void
 Scheduler::processAccEvent() {
-    panic_if(!selectedTask, "ACC without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
-    bool success = accPort.sendTimingReq(t->pkt);
+    bool success = accPort.sendTimingReq(accQueue.front().pkt);
     if (success) {
-        DPRINTF(Scheduler, "Send Acc request %d to accumulator\n", t->cmdID);
+        DPRINTF(Scheduler, "Send Acc request %d to accumulator\n", accQueue.front().cmdID);
+        accQueue.pop_front();
         if (!triggerEvent.scheduled()) {
             schedule(triggerEvent, clockEdge(Cycles(1)));
         }
@@ -961,20 +994,11 @@ Scheduler::processAccEvent() {
 }
 void
 Scheduler::processSwitchEvent() {
-    panic_if(!selectedTask, "Switch without selected task");
-    Task *t = selectedTask;
-    selectedTask = nullptr;
-    bool success = switchControllerPort.sendTimingReq(t->pkt);
-    if (success) {
-        DPRINTF(Scheduler, "Send Switch request %d to switchCtrl\n", t->cmdID);
-        if (!triggerEvent.scheduled()) {
-            schedule(triggerEvent, clockEdge(Cycles(1)));
-        }
-    }
-    else {
-        // need to store and retry
-        DPRINTF(Scheduler, "switch busy, stalling switch request.\n");
-    }
+    panic_if(!switchPkt, "Missing SWITCH packet");
+
+    switchControllerPort.sendPacket(switchPkt);
+    DPRINTF(Scheduler, "Send Switch request to switchCtrl\n");
+    switchPkt = nullptr;
 }
 
 } // namespace gem5
