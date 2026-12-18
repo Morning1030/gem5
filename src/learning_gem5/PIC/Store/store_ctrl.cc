@@ -114,6 +114,7 @@ StoreCtrl::handleRequest(PacketPtr pkt)
     byte_per_row = lsPayload->byte_per_row;
     offset = lsPayload->offset;
     row_store_ptr = 0;
+    src_offset = 0;
 
     one_shot = (byte_per_row == offset);
 
@@ -144,7 +145,9 @@ StoreCtrl::handleResponse(PacketPtr pkt) {
         instPort.sendPacket(pendingReqPkt);
     }
     else {
-        src += byte_per_row;
+        uint64_t nextBaseAddrBank = (src << __builtin_ctz(bitlineNum / 8)) + byte_per_row + src_offset;
+        src = nextBaseAddrBank >> __builtin_ctz(bitlineNum / 8);
+        src_offset = nextBaseAddrBank & 0b111;
         dst += offset;
         schedule(bankFetchEvent, clockEdge(Cycles(1)));
     }    
@@ -164,7 +167,7 @@ StoreCtrl::processBankFetchEvent()
     PacketPtr pkt = new Packet(request, MemCmd::ReadReq);
     pkt->allocate();
 
-    BankFetchReq bankFetchReq{src, dst, fetchSize};
+    BankFetchReq bankFetchReq{src, dst, fetchSize, src_offset};
     pkt->pushSenderState(new BankFetchSenderState(bankFetchReq));
     bankFetchPort.sendPacket(pkt);
     

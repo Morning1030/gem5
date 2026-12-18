@@ -273,8 +273,6 @@ BankFetch::processAtomicBankFetchEvent()
 void
 BankFetch::processAlignEvent()
 {
-    // algin the response from cache bank to a dma write requests
-    offset = nextBankAddr & 0b111;
 
     RequestPtr request = std::make_shared<Request>(
         v_addr_ptr,
@@ -284,7 +282,7 @@ BankFetch::processAlignEvent()
     );
     PacketPtr pkt = new Packet(request, MemCmd::WriteReq);
     pkt->allocate();
-    pkt->setData((cacheBankData.data() + offset));
+    pkt->setData(cacheBankData.data());
     
     dmaWritePort.sendPacket(pkt);
     

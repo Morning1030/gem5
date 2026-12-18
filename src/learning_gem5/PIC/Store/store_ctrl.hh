@@ -12,6 +12,7 @@ namespace gem5
         uint64_t src;
         uint64_t dst;
         uint32_t nBytes;
+        uint8_t src_offset;
     };
     struct BankFetchSenderState : public Packet::SenderState {
         BankFetchReq req;
@@ -59,6 +60,7 @@ namespace gem5
             uint16_t row;                   
             uint16_t byte_per_row;
             uint16_t offset;
+            uint8_t src_offset;
 
             bool one_shot;
             uint16_t row_store_ptr;
