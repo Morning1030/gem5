@@ -50,8 +50,8 @@ system.cmd_state_helper = CmdStateHelper(system=system)
 # The frontend's exit_on_finish fires once the SETs are sent, before P2S has
 # written anything, so the run ends when the P2S under test reports done.
 # Run one P2S command per simulation: the first done ends it.
-system.p2s_l = P2S_L(system=system, exit_on_done=True)
-system.p2s_r = P2S_R(system=system, exit_on_done=True)
+system.p2s_l = P2S_L(system=system, exit_on_done=False)
+system.p2s_r = P2S_R(system=system, exit_on_done=False)
 system.p2s_r_t = P2S_R_T(system=system, exit_on_done=True)
 
 # Load path, one SimObject per RTL module (PolymorPIC_main_in_cache.scala):

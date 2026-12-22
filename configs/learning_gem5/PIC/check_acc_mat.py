@@ -15,7 +15,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import acc_test_data as d
+import configs.learning_gem5.PIC.ACC.acc_test_data as d
 
 MAT_RE = re.compile(r'^\s*(\d+): system\.mats\d+: bank (\d+) way (\d+): '
                     r'(read|write) array (\d+) row (\d+) = (0x[0-9a-f]+|0)\b',

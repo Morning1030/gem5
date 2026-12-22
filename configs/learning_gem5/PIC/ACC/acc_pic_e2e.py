@@ -25,7 +25,7 @@ from pic_cache import PICCache
 # acc_test_data sits next to this config; gem5 does not always put the
 # config's own directory on sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import acc_test_data
+import acc_test_data as acc_test_data
 
 parser = argparse.ArgumentParser(description="PolymorPIC ACC PIC cache E2E")
 parser.add_argument("--width", type=int, choices=[16, 32], default=32,

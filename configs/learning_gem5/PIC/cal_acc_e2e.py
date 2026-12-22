@@ -65,7 +65,7 @@ from m5.objects import *
 # The data modules sit next to this config; gem5 does not always put the
 # config's own directory on sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import acc_test_data as atd
+import configs.learning_gem5.PIC.ACC.acc_test_data as atd
 import cal_test_data as ctd
 
 CASE = sys.argv[1] if len(sys.argv) > 1 else 'u16'

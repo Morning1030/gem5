@@ -135,9 +135,10 @@ PicTestFrontend::buildProtocolSmokeTrace()
             size,
             1
         ));
-        // append(PicFunctionBuilder::exe(
-        //          f[0], static_cast<uint8_t>(f[1]), 2, exe));
-        // }
+        uint8_t commandId = 1;
+        for (const std::string &line : calCmds)
+            appendExe(line, commandId++);
+        return;
 
         return;
     }
@@ -145,12 +146,30 @@ PicTestFrontend::buildProtocolSmokeTrace()
     if (trace == "store") {
         append(
             PicFunctionBuilder::store(
-                0x08000, // onChipSource
+                0x2000, // onChipSource
                 0x80001F00, // dramDestination
                 8,          // row
                 16,         // bytesPerRow
                 64,         // rowOffset
-                7           // commandId
+                1           // commandId
+            ));
+        append(
+            PicFunctionBuilder::store(
+                0x4000, // onChipSource
+                0x80001F0F, // dramDestination
+                8,          // row
+                16,         // bytesPerRow
+                64,         // rowOffset
+                2           // commandId
+            ));
+        append(
+            PicFunctionBuilder::store(
+                0x6000, // onChipSource
+                0x80001FF0, // dramDestination
+                8,          // row
+                16,         // bytesPerRow
+                64,         // rowOffset
+                3           // commandId
             ));
         return;
     }
@@ -265,28 +284,28 @@ PicTestFrontend::buildProtocolSmokeTrace()
         // in check_p2s_mat.py.
 
         // P2S_L
-        // append(
-        //     PicFunctionBuilder::p2sl(
-        //         0x80010000,
-        //         0x00002000,    // mat 1 (mat 0 is a normal cache way)
-        //         64,     // row
-        //         64,     // byte per row (unused by P2S_L)
-        //         128,    // offset (row stride in bytes)
-        //         2,
-        //         7));
+        append(
+            PicFunctionBuilder::p2sl(
+                0x80010000,
+                0x00002000,    // mat 1 (mat 0 is a normal cache way)
+                64,     // row
+                64,     // byte per row (unused by P2S_L)
+                128,    // offset (row stride in bytes)
+                2,
+                7));
 
         // P2S_R
-        // append(
-        //     PicFunctionBuilder::p2sr(
-        //         0x80030000,
-        //         0x00000016,    // base arrayID 22 -> mats 1~2
-        //         64,     // row
-        //         512,     // byte per row (nCols)
-        //         2560,    // offset (row stride in bytes)
-        //         3,
-        //         2,
-        //         7,
-        //         false));
+        append(
+            PicFunctionBuilder::p2sr(
+                0x80030000,
+                0x00000016,    // base arrayID 22 -> mats 1~2
+                64,     // row
+                512,     // byte per row (nCols)
+                2560,    // offset (row stride in bytes)
+                3,
+                2,
+                7,
+                false));
 
         // P2S_R_T
         append(

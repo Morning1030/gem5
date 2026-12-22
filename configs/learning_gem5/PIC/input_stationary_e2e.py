@@ -26,56 +26,6 @@ def dram_byte(a):
     return ((a * 0x9E) ^ (a >> 7) ^ 0x5A) & 0xFF
 
 
-# (name, src vaddr, dst array address, row, bytePerRow, offset)
-# CASES = [
-#     ("Inside one page (one_shot)",
-#       array_addr(1, 0, 0, 0), 0x80005000, 16, 64, 64),
-#     ("end at one page(one shot)",
-#      array_addr(2, 1, 1, 10), 0x80001F00, 16, 16, 16),
-#     ("one shot but cross DRAM page",
-#       array_addr(2, 1, 1, 10), 0x80001F00, 64, 16, 16)
-#     ("one row cross page",
-#       array_addr(3, 0, 3, 508), 0x80001FFC, 4, 16, 64),
-#     ("rows on different page",
-#      array_addr(2, 1, 1, 50), 0x80001F00, 64, 8, 64),
-#     ("one row cross page and array",
-#      array_addr(2, 1, 1, 511), 0x80001F00, 64, 16, 64)
-# ]
-# CASES = [
-#     ("one shot but cross DRAM page",
-#        array_addr(2, 1, 1, 10), 0x80001F00, 64, 16, 16)
-# ]
-
-
-# def expected_words(src, dst, row, bpr, off):
-#     """What ReadPostProcess should write: the rows' bytes back to back
-#     (the Aligner only flushes at the end of the whole LOAD), packed into
-#     little-endian 64-bit words at dst, dst + 1, ...; a short last word is
-#     zero-padded."""
-#     data = bytearray()
-#     for r in range(row):
-#         base = src + r * off
-#         data += bytes(dram_byte(base + i) for i in range(bpr))
-#     data += bytes(-len(data) % 8)
-#     return [(dst + k, int.from_bytes(data[8 * k:8 * k + 8], 'little'))
-#             for k in range(len(data) // 8)]
-
-
-# expected = []   # (case index, array address, value)
-# for ci, (_, src, dst, row, bpr, off) in enumerate(CASES):
-#     expected += [(ci, a, v) for a, v in expected_words(src, dst, row, bpr,
-#                                                        off)]
-# written = {a: v for _, a, v in expected}
-# assert len(written) == len(expected), "two cases write the same word"
-
-# # Neighbours of each case's range that nothing writes must stay 0.
-# guards = []
-# for ci, (_, src, dst, row, bpr, off) in enumerate(CASES):
-#     n = sum(1 for c, _, _ in expected if c == ci)
-#     for a in (dst - 1, dst + n):
-#         if a not in written and split_addr(a)[0] >= FIRST_PIC_MAT:
-#             guards.append(a)
-
 # --------------------------------------------------------------------------
 # System
 # --------------------------------------------------------------------------
