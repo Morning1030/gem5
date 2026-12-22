@@ -44,6 +44,9 @@ class BankFetch : public ClockedObject {
         MemSidePort cacheBankPort;
         MemSidePort dmaWritePort;
         RequestorID requestorId;
+        uint64_t pageSize;
+        uint64_t bitlineNum;
+        
         PacketPtr pendingReqPkt;
         bool bankFetchDone;
 

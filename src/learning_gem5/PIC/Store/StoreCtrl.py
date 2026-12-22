@@ -10,6 +10,7 @@ class StoreCtrl(ClockedObject):
     system = Param.System(
         Parent.any, "System used to allocate StoreCtrl requestor ID"
     )
+    bitline_num = Param.Unsigned(64, "Num of bits of a cache wordline")
 
     inst_port = ResponsePort("CPU side port, receives MMIO requests")
     bank_fetch_port = RequestPort("Cache Bank side port, request to take data from cache bank")

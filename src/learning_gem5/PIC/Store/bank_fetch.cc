@@ -10,15 +10,14 @@
 #include "debug/BankFetch.hh"
 namespace gem5
 {
-constexpr uint64_t pageSize = 4096;     // 4KB
-constexpr uint64_t bitlineNum = 64;
-
 BankFetch::BankFetch(const BankFetchParams &params) :
     ClockedObject(params),
     instPort(params.name + ".inst_port", this),
     cacheBankPort(params.name + ".cb_port", this, PICPortID::CB),
     dmaWritePort(params.name + ".dma_port", this, PICPortID::DMA),
     requestorId(params.system->getRequestorId(this, "BankFetch")),
+    pageSize(params.page_size),
+    bitlineNum(params.bitline_num),
     pendingReqPkt(nullptr),
     bankFetchDone(true),
     cacheBankData(pageSize + bitlineNum / 8),
@@ -155,6 +154,7 @@ BankFetch::handleRequest(PacketPtr pkt)
     src = bankFetchReq.src;
     dst = bankFetchReq.dst;
     nBytes = bankFetchReq.nBytes;
+    offset = bankFetchReq.src_offset;
     // DMA variables
     v_addr_ptr = dst; // DRAM address ptr
     final_v_addr = dst + nBytes;
@@ -164,7 +164,7 @@ BankFetch::handleRequest(PacketPtr pkt)
     nextBankAddr = src;
     validNBytes = (final_v_addr > next_page_begin_addr) ? next_page_begin_addr - v_addr_ptr : final_v_addr - v_addr_ptr;
     startRow = nextBankAddr;
-    endRow = nextBankAddr + ((validNBytes - 1) / (bitlineNum / 8));
+    endRow = nextBankAddr + ((offset + validNBytes - 1) / (bitlineNum / 8));
     bankRowPtr = startRow;
     rowsReceived = 0;
     DmaReqCnt = ((final_v_addr - 1) >> __builtin_ctz(pageSize)) - (dst >> __builtin_ctz(pageSize)) + 1;
@@ -282,12 +282,14 @@ BankFetch::processAlignEvent()
     );
     PacketPtr pkt = new Packet(request, MemCmd::WriteReq);
     pkt->allocate();
-    pkt->setData(cacheBankData.data());
+    pkt->setData(cacheBankData.data() + offset);
     
     dmaWritePort.sendPacket(pkt);
     
     v_addr_ptr = next_page_begin_addr;
-    nextBankAddr += validNBytes;
+    uint64_t nextAddr = (nextBankAddr << __builtin_ctz(bitlineNum / 8)) + validNBytes + offset;
+    nextBankAddr = (nextAddr >> __builtin_ctz(bitlineNum / 8));
+    offset = nextAddr & 0b111;
     // not only one page
     if (v_addr_ptr < final_v_addr) {
         // update address for next page 
@@ -296,7 +298,7 @@ BankFetch::processAlignEvent()
         // validNBytes, startRow, endRow for this page
         validNBytes = (final_v_addr > next_page_begin_addr) ? next_page_begin_addr - v_addr_ptr : final_v_addr - v_addr_ptr;
         startRow = nextBankAddr;
-        endRow = (nextBankAddr + (validNBytes - 1)  / (bitlineNum / 8));
+        endRow = (startRow + (offset + validNBytes - 1)  / (bitlineNum / 8));
         bankRowPtr = startRow;
         rowsReceived = 0;
             

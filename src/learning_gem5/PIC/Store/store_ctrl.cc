@@ -13,6 +13,7 @@ StoreCtrl::StoreCtrl(const StoreCtrlParams &params) :
     instPort(params.name + ".inst_port", this),
     bankFetchPort(params.name + ".bank_fetch_port", this),
     requestorId(params.system->getRequestorId(this, "StoreCtrl")),
+    bitlineNum(params.bitline_num),
     pendingReqPkt(nullptr),
     one_shot(false),
     row_store_ptr(0),

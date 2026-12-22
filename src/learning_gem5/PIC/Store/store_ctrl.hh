@@ -53,6 +53,7 @@ namespace gem5
             MemSidePort bankFetchPort;
 
             RequestorID requestorId;
+            uint64_t bitlineNum;
             PacketPtr pendingReqPkt;
 
             uint64_t src;

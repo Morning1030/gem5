@@ -131,7 +131,7 @@ PicTestFrontend::buildProtocolSmokeTrace()
         // append switch(PicFunctionBuilder::switch());
         append(PicFunctionBuilder::load(
             0x80001000,
-            0x10020000,
+            0x02000,
             size,
             1
         ));
